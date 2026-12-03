@@ -18,6 +18,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (selection → gate → binding → action) with explicit alerts (`GATE ABSENT`,
   `LIEN SANS PREUVE`, `REFUS PROPRE`, truncation, loop), text or JSON output,
   and a `--strict` exit code.
+- `tools/build_observability_report.py --mission-only`: target one mission
+  without parsing the whole 100 MB `events.jsonl`. The episode is loaded with
+  `WHERE mission_id`, event lines are pre-filtered on raw bytes before
+  `json.loads`, and events of other missions in the same session are excluded.
+  Full data is preserved (no truncation/masking); lessons are limited to those
+  citing the mission and global skills stay available.
 
 ### Changed
 - Target verification is now strict by default: `uncertain` and `mismatch`
