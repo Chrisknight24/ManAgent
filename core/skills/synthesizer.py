@@ -320,6 +320,7 @@ class SkillSynthesizer:
 
         prompt = self.prompt_loader.load(
             "skill_synthesis.md",
+            lang=getattr(getattr(self.llm, "runtime_state", None), "language", "en"),
             combined_signature=combined_signature,
             trees=recent_trees,
             golden_traces=golden_runs,

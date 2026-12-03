@@ -53,6 +53,31 @@ def test_non_tool_steps_ignored():
     assert find_unknown_plan_tools(plan, set(), set()) == []
 
 
+def test_direct_answer_pseudo_tool_is_normalized():
+    # Mission fb915631 : `type=tool_call, tool_name=direct_answer` était refusé
+    # comme outil inconnu alors que la même intention, écrite avec
+    # `type=direct_answer`, passait. Une seule intention = un seul verdict.
+    step = PlanStep(
+        id="s1", description="d", type=StepType.TOOL_CALL,
+        tool_name="direct_answer", tool_args_json='{"texte": "ok"}',
+        response_text="Voici la réponse.", expected_result="true",
+    )
+    assert step.type == StepType.DIRECT_ANSWER
+    assert step.tool_name is None
+    assert step.tool_args_json == "{}"
+    assert find_unknown_plan_tools(_plan(step), set(), set()) == []
+
+
+def test_direct_answer_spellings_have_identical_verdict():
+    as_type = PlanStep(id="s1", description="d", type=StepType.DIRECT_ANSWER,
+                       response_text="réponse", expected_result="any")
+    as_tool = PlanStep(id="s1", description="d", type=StepType.TOOL_CALL,
+                       tool_name="direct_answer", response_text="réponse",
+                       expected_result="any")
+    assert find_unknown_plan_tools(_plan(as_type), set(), set()) == \
+        find_unknown_plan_tools(_plan(as_tool), set(), set())
+
+
 def test_mission_success_needs_material_action():
     assert is_mission_success(False, 0) == (True, "")
     assert is_mission_success(True, 2)[0] is True

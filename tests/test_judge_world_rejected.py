@@ -83,7 +83,7 @@ def test_novelty_voit_rejected():
     assert res is not None
 
 
-def _validator(calls):
+def _validator(calls, available_tools=None, perception_tools=None):
     async def fake_gen(prompt, schema, tag=None, **kw):
         calls["prompt"] = prompt
         return PlanValidationDecision(is_conformant=True, reason="ok")
@@ -93,9 +93,9 @@ def _validator(calls):
         prompt_loader=PromptLoader(),
         rules_text="regles",
         language="en",
-        available_tools={"keyboard"},
+        available_tools=available_tools or {"keyboard"},
         production_skills=set(),
-        perception_tools=set(),
+        perception_tools=perception_tools or set(),
         tool_returns={},
         availability_summary="keyboard",
     )
@@ -268,6 +268,55 @@ def test_gate_perception_non_consommee_refusee():
     assert len(hits) == 1 and "step_4" in hits[0]
     assert "non consommée" not in hits[0] and "Branchez" not in hits[0]
     assert "execute_if" in hits[0] and "$@_data_step_4" in hits[0]
+
+
+def test_perception_directe_consommee_non_refusee():
+    """Un appel perception direct dont la sortie est lue n'est plus un refus."""
+    calls = {}
+    v = _validator(
+        calls,
+        available_tools={"keyboard", "vision"},
+        perception_tools={"vision"},
+    )
+    perc = PlanStep(
+        id="step_4", description="capturer", type=StepType.TOOL_CALL,
+        tool_name="vision", tool_args_json='{"mode": "image"}',
+        expected_result="any", output_variable_name="data_capture",
+    )
+    use = PlanStep(
+        id="step_5", description="utiliser", type=StepType.TOOL_CALL,
+        tool_name="keyboard", tool_args_json='{"text": "$@_data_capture"}',
+        expected_result="true",
+    )
+    out = asyncio.run(v.validate(
+        plan=_plan(perc, use), child_solver_id="s1", target_goal="g",
+        previous_attempts=[], mission_history_tree=None,
+    ))
+    assert bool(out) is True
+    assert list(getattr(v, "_last_unconsumed_warnings", None) or []) == []
+    # Le juge du plan voit l'appel direct autorise, pas un refus.
+    assert "Appels perception directs" in calls["prompt"]
+
+
+def test_perception_non_consommee_avertissement_non_bloquant():
+    """Le plan passe ; le warning est orienté jugement, pas action."""
+    calls = {}
+    v = _validator(calls, available_tools={"keyboard", "vision", "perceive_understand"})
+    perc = _perc_step("step_4", '{"question": "YouTube ?"}')
+    ans = PlanStep(
+        id="step_5", description="dire", type=StepType.DIRECT_ANSWER,
+        expected_result="ok", response_text="YouTube affiché.",
+    )
+    out = asyncio.run(v.validate(
+        plan=_plan(perc, ans), child_solver_id="s1", target_goal="g",
+        previous_attempts=[], mission_history_tree=None,
+    ))
+    assert bool(out) is True
+    warns = list(getattr(v, "_last_unconsumed_warnings", None) or [])
+    assert len(warns) == 1 and "step_4" in warns[0]
+    assert "Soyez vigilant" in warns[0]
+    # Le juge de convergence ne travaille pas : pas de consigne d'action.
+    assert "Décris" not in warns[0] and "actions" not in warns[0]
 
 
 def test_gate_perception_consommee_ou_attente_passe():

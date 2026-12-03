@@ -46,6 +46,15 @@ ENTITY_MANIFEST: Dict[str, str] = {
         "évalue leur niveau de risque et valide la cohérence par rapport aux critères. "
         "Erreurs typiques : validation d'un plan non conforme, rejet abusif d'un plan valide."
     ),
+    "TargetResolver": (
+        "Traduit une intention de ciblage en une cible observable : choisit une cible "
+        "fraîche dans le monde perçu, demande une inspection quand la preuve manque, "
+        "et refuse honnêtement plutôt que de deviner. Écrit les arguments de cible et "
+        "les noms locaux lus par les étapes suivantes. Erreurs typiques : cible qui "
+        "n'existe plus (absente, périmée, hors portée), ancre non supportée par le "
+        "contrat déclaré, preuve insuffisante pour autoriser une action, point publié "
+        "hors du rectangle qui l'accompagne."
+    ),
 }
 
 def get_entity_role(entity_type: Optional[str]) -> str:

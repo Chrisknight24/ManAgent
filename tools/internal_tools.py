@@ -427,6 +427,25 @@ async def llm_analyze_data(args: Dict[str, Any], runtime_state) -> Dict[str, Any
                 is_multimodal = True
 
     if is_multimodal:
+        # Le contenu fait foi : une image déclarée mais corrompue/illisible ne
+        # doit jamais partir comme faux data URI (le provider répondrait
+        # « unsupported image » et masquerait la vraie cause).
+        from providers.media_utils import validate_image_asset
+        invalid_reason = validate_image_asset(asset)
+        if invalid_reason:
+            msg = _(
+                "Image '{source}' non analysable : {reason}. Aucune description "
+                "visuelle n'est possible ; le fichier doit être ré-attaché ou "
+                "fourni dans un format image valide."
+            ).format(source=source, reason=invalid_reason)
+            Logger.warning(f"[llm_analyze_data] {msg}")
+            return {
+                "result": False,
+                "data": None,
+                "error_reason": msg,
+                "message": msg
+            }
+
         llm = await _get_tools_llm(runtime_state)
         if not llm:
             msg = _("Aucun LLM disponible pour l'analyse.")
@@ -1222,6 +1241,55 @@ def _emit_target_gate(
         pass
 
 
+def _emit_target_verification(
+    runtime_state,
+    *,
+    source: str,
+    local_name: str,
+    outcome,
+    attempt: int = 1,
+    attempts: int = 1,
+    warnings: Optional[List[str]] = None,
+) -> None:
+    """Un evenement `target.verification` par passe de verification.
+
+    Les gates post-producteur verifiaient sans tracer : leurs verdicts
+    n'existaient que dans `target.gate`, donc un mismatch pouvait disparaitre
+    de l'historique de verification. Chaque appel du verificateur laisse
+    desormais une ligne, quel que soit le chemin (selection ou gate).
+    """
+    if outcome is None:
+        return
+    try:
+        ctx = getattr(runtime_state, "execution_context", None) or {}
+        solver_id = ctx.get("solver_id") if isinstance(ctx, dict) else None
+        mission_id = ctx.get("mission_id") if isinstance(ctx, dict) else None
+        fields: Dict[str, Any] = {
+            "verdict": str(getattr(outcome, "verdict", "") or "")[:24],
+            "confidence": str(getattr(outcome, "confidence", "") or "")[:24],
+            "next": str(getattr(outcome, "next", "") or "")[:24],
+            "reliability": str(getattr(outcome, "reliability", "") or "")[:24],
+            "reason": str(getattr(outcome, "reason", "") or "")[:300],
+            "source": str(source or "")[:120],
+            "attempt": int(attempt),
+            "attempts": int(attempts),
+        }
+        name = str(local_name or getattr(outcome, "local_name", "") or "")
+        if name:
+            fields["local_name"] = name[:120]
+        if warnings:
+            fields["warnings"] = [str(w)[:200] for w in list(warnings)[:5]]
+        if mission_id:
+            fields["mission_id"] = mission_id
+        if solver_id:
+            fields["solver_id"] = solver_id
+        if getattr(outcome, "capability_missing", False):
+            fields["capability_missing"] = True
+        Logger.event("target.verification", **fields)
+    except Exception:
+        pass
+
+
 async def _gate_produced_target(
     runtime_state,
     *,
@@ -1269,6 +1337,14 @@ async def _gate_produced_target(
         world=world,
         media_assets=media_assets,
         verifier_hint=verifier_hint,
+    )
+    # Une passe de verification, une ligne : le gate ne doit pas etre le seul
+    # temoin de son propre verdict (11 appels pour 4 evenements, vecu).
+    _emit_target_verification(
+        runtime_state,
+        source=source,
+        local_name=getattr(entry, "local_name", ""),
+        outcome=outcome,
     )
     _emit_target_gate(
         runtime_state,

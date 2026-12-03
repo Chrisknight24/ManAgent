@@ -74,6 +74,7 @@ class SkillRepairEngine:
 
         prompt = self.prompt_loader.load(
             "skill_repair.md",
+            lang=getattr(getattr(self.llm, "runtime_state", None), "language", "en"),
             skill_id=skill_id,
             action=action,
             obj=obj,

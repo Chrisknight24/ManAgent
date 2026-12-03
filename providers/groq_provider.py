@@ -12,6 +12,7 @@ import aiohttp
 import json
 import asyncio
 from core.i18n import _
+from utils.json_utils import loads_lenient
 from providers.base_provider import (
     BaseProvider,
     ProviderQuotaExhaustedError,
@@ -293,6 +294,6 @@ class GroqProvider(BaseProvider):
                     clean_none(item)
             return obj
 
-        parsed_data = json.loads(raw_json_str)
+        parsed_data = loads_lenient(raw_json_str)
         cleaned_data = clean_none(parsed_data)
         return response_schema.model_validate_json(json.dumps(cleaned_data))

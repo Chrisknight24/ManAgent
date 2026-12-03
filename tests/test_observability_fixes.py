@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from memory.lesson_store import LessonStore
-from tools.build_observability_report import render_html
+from tools.build_observability_report import render_html, write_html
 
 
 def _store(tmp_path):
@@ -42,6 +42,23 @@ def test_script_end_tag_is_escaped_case_insensitively():
     html = render_html({"episodes": [{"x": "</SCRIPT>"}], "lessons": [],
                         "skills": [], "sessions": []})
     assert "</SCRIPT>" not in html
+
+
+def test_write_html_streams_without_masking_and_escapes(tmp_path):
+    """Écriture disque = mêmes données, sans construire la chaîne géante."""
+    data = {
+        "episodes": [{"x": "</SCRIPT>" * 50, "y": "donnée observable"}],
+        "lessons": [],
+        "skills": [],
+        "sessions": [],
+    }
+    out = tmp_path / "report.html"
+    write_html(data, str(out))
+    html = out.read_text(encoding="utf-8")
+    assert "</SCRIPT>" not in html
+    assert "__DATA_JSON__" not in html
+    assert '"donnée observable"' in html
+    assert '"episodes"' in html
 
 
 def test_target_lifecycle_view_is_wired():

@@ -1,7 +1,7 @@
 ## STEP GRAMMAR
 
 Each step N automatically produces two channels:
-- `$@_bool_step_N`: True if step N ran without error, False otherwise.
+- `$@_bool_step_N`: True if step N succeeded (for a yes/no perception: yes), False otherwise (no, or failure).
 - `$@_data_step_N`: the returned text / data.
 
 ### Variables
@@ -11,16 +11,18 @@ Each step N automatically produces two channels:
 - `output_variable_name` NEVER goes into `tool_args_json` (top-level field only).
 - Copy names EXACTLY; never invent a suffix.
 {% if targets_enabled %}
-- `output_target_name` names a target produced by the step (no `data_`/`bool_` prefix). Reuse it as `$@_<name>` only in a target consumer argument.
-- Any action that consumes a target must receive a local name produced before it; a missing required target parameter makes the plan invalid.
-- To create a target, use a tool whose contract declares `produces`; a tool without `produces` cannot carry `output_target_name`.
-- Never a raw reference, host identifier or invented key.
+- `output_target_name` names a produced target, reused as `$@_<name>` only in a consumer argument.
+- A consuming action receives a local name produced before it; a missing required target parameter invalidates the plan.
+- Create a target with a tool whose contract declares `produces`; otherwise `output_target_name` is forbidden.
+- First target: `perceive_understand` + `source_tool` + `target_producer` + `target_description` + `output_target_name`, then consume `$@_<name>`. Never guess a candidate key (`t1`, `preset_*`): it only exists at runtime.
 {% endif %}
 
 ### Conditions (`execute_if`) — two forms only
-- `$@_bool_step_N == True` (or `== False`): step N ran (or failed).
-- `$@_data_step_N == "exact text"` (or `!=`): what it returned. To branch on a world fact, read it first with `perceive_understand` (`format_response="yes or no"`), then test `== "yes"` / `== "no"`.
+- `$@_bool_step_N == True` (or `== False`): step N succeeded (or failed). For a yes/no perception (`perceive_understand` + `format_response="yes or no"` + `expected_result="any"`), this is the VERDICT: True = yes, False = no (a "no" is a value, not a failure).
+- `$@_data_step_N == "exact text"` (or `!=`): what it returned, comparing the TEXT.
 - `and` / `or` allowed. FORBIDDEN: `.result`, `.data`, `IN`, `CONTAINS`, functions.
+
+> Do not branch a yes/no perception on `$@_data_step_N == "yes"/"no"`: on "no", `data` may be a fallback description. The boolean carries the verdict.
 
 ### Advanced step fields
 - `is_crucial: true`: highlights the data in the RUM (Mission Useful Registry). Reserve it for data that ANSWERS the question (result, value, final confirmation), never for intermediate artefacts.
@@ -30,7 +32,7 @@ Each step N automatically produces two channels:
 - `execute_skill`: only if a matching skill is listed. All its required parameters must be filled (`@$_param_...`, never empty).
 
 ### Analyzing data or an image
-`llm_analyze_data` handles ONLY an already-produced variable (`source: "$@_data_xxx"`). There is no magic source (`current_screen`). For visuals: first a capture tool → `output_variable_name`, then pass `$@_data_...` to `llm_analyze_data` (declared image: `$@_data_<step>_<field>`). Never an `abstract_task` to inspect a variable: direct `tool_call`.
+`llm_analyze_data` handles ONLY an already-produced variable (`source: "$@_data_xxx"`). There is no magic source (`current_screen`). For visuals: first a capture tool → `output_variable_name`, then use its result; otherwise the harness will warn at convergence. Pass `$@_data_...` to `llm_analyze_data` (declared image: `$@_data_<step>_<field>`). Never an `abstract_task` to inspect a variable: direct `tool_call`.
 
 {# P-D (GO 03/11): the final checklist now lives in the separate include
    `plan_checklist.md` (anti-duplicate — the planner prompt has its own

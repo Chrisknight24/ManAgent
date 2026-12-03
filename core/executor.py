@@ -6,7 +6,7 @@ import os
 import base64
 import mimetypes
 from typing import List, Optional, Tuple, Any, Dict
-from .plan_models import Plan, PlanStep, SolverResult, ExecutionStatus, StepType, ConvergenceDecision, classify_failure_origin
+from .plan_models import Plan, PlanStep, SolverResult, ExecutionStatus, StepType, ConvergenceDecision, classify_failure_origin, is_alignment_failure_code
 from core.constants import Events, ASSET_INLINE_LIMIT
 from utils.logger import Logger
 import re
@@ -29,31 +29,59 @@ class _ConditionError(Exception):
     elle n'est jamais sautée silencieusement."""
 
 
-def _failure_error_code(node: Any) -> str:
-    """Code d'erreur porté par le bundle d'échec d'un nœud (dict ou objet).
+def _error_code_of(value: Any) -> str:
+    """Code d'erreur fermé porté par un objet hôte/outil, dict ou objet.
 
-    Deux formes coexistent dans le code : `{"error": {"code": ...}}` (erreurs
-    d'outil fermées) et un objet portant `error_code`. On lit les deux, jamais
-    on ne devine.
+    Formes connues : `{"error": {"code": ...}}`, `{"error_code": ...}`, un
+    objet avec `.error.code` ou `.error_code`. On lit, on ne devine pas :
+    absence de code = chaîne vide (jamais un code inventé).
     """
-    try:
-        bundle = getattr(node, "failure_bundle", None)
-    except Exception:
-        return ""
-    if bundle is None:
+    if value is None:
         return ""
     try:
-        if isinstance(bundle, dict):
-            error = bundle.get("error")
+        if isinstance(value, dict):
+            error = value.get("error")
             if isinstance(error, dict):
-                return str(error.get("code") or "").strip()
-            return str(bundle.get("error_code") or "").strip()
-        error = getattr(bundle, "error", None)
+                code = str(error.get("code") or "").strip()
+                if code:
+                    return code
+            return str(value.get("error_code") or value.get("code") or "").strip()
+        error = getattr(value, "error", None)
         if isinstance(error, dict):
-            return str(error.get("code") or "").strip()
-        return str(getattr(bundle, "error_code", "") or "").strip()
+            code = str(error.get("code") or "").strip()
+            if code:
+                return code
+        if error is not None and not isinstance(error, dict):
+            code = str(getattr(error, "code", "") or "").strip()
+            if code:
+                return code
+        return str(getattr(value, "error_code", "") or "").strip()
     except Exception:
         return ""
+
+
+def _failure_error_code(node: Any) -> str:
+    """Code d'erreur porté par un nœud d'exécution, quel que soit son canal.
+
+    Trois canaux coexistent : `failure_bundle` (skills), `result` (enveloppe
+    brute de l'outil) et `error_code` (routage interne). La branche outil et la
+    branche convergence doivent lire le MÊME code : sans ça, une panne
+    d'infrastructure détectée sur le résultat est perdue au moment de la
+    convergence, et l'échec est imputé au plan (mission 2 : `PROVIDER_UNAVAILABLE`
+    classé `CONVERGENCE_FAILURE`).
+    """
+    for attr in ("failure_bundle", "result"):
+        try:
+            code = _error_code_of(getattr(node, attr, None))
+        except Exception:
+            code = ""
+        if code:
+            return code
+    try:
+        return str(getattr(node, "error_code", "") or "").strip()
+    except Exception:
+        return ""
+
 
 
 # Sentinelle BUG-2 : opérande NON scalaire (dict/liste) issu de l'interpolation
@@ -69,6 +97,13 @@ _NONSCALAR = object()
 # cherche comme un nom -> "Variable ... introuvable"). Noms de nos
 # méta-outils internes, aucun hôte cité.
 _REFERENCE_FIELDS = frozenset({"source_data", "source", "sources"})
+
+# Etapes d'alignement/perception : un `false` y est une DONNEE (le monde ne
+# correspond pas), pas une panne d'outil.
+_ALIGNMENT_STEP_TOOLS = frozenset({"perceive_understand", "perceive_action"})
+# Le code d'échec suffit : `is_alignment_failure_code` classe par préfixe
+# (`TARGET_*` / `SURFACE_*`, moins les codes de contrat). Aucune liste de noms
+# de codes n'est tenue ici : un hôte peut en ajouter sans mise à jour.
 
 
 def resolve_wait_ms(planner_ms: Any, host_ms: Any, default_ms: Any) -> Tuple[int, str]:
@@ -128,8 +163,14 @@ class Executor:
         # Anti faux-succès (Alerte 1) : seules les actions matérielles comptent.
         tool_call_count = 0
         material_success_count = 0
-        # Étapes cruciales sautées : une mission ne converge jamais dessus.
+        evidence_success_count = 0
+        # Étapes cruciales sautées : signal RUM/observabilité UNIQUEMENT. Une
+        # branche conditionnelle exclusive en saute toujours une : ce n'est pas
+        # un échec de convergence.
         skipped_crucial_ids: List[str] = []
+        # Toutes les étapes sautées par branchement (cruciales ou non) : sert
+        # au log final honnête, jamais à bloquer la convergence.
+        skipped_step_ids: List[str] = []
         # Micro-réessais locaux : 1 seul par étape et par tentative (cas H4 :
         # chargement en cours). Jamais sur args invalides (attendre ne répare
         # pas une mauvaise commande).
@@ -142,7 +183,7 @@ class Executor:
             "syntax", "syntaxe",
         )
         # Outils d'alignement : un `false` n'est pas une panne du monde.
-        _ALIGNMENT_STEP_TOOLS = frozenset({"perceive_understand", "perceive_action"})
+        # (constante module `_ALIGNMENT_STEP_TOOLS`)
 
         if not hasattr(self.solver.runtime_state, 'mission_rum'):
             self.solver.runtime_state.mission_rum = {}
@@ -157,6 +198,7 @@ class Executor:
                         error_reason=_("Exécution interrompue"),
                         failure_class=FailureClass.USER_CANCELLED,
                         material_success_count=material_success_count,
+                        evidence_success_count=evidence_success_count,
                         tool_call_count=tool_call_count,
                         skipped_crucial_ids=list(skipped_crucial_ids),
                     )
@@ -198,6 +240,7 @@ class Executor:
                             Logger.info(f"[Executor] ⏭️ Étape [{step.id}] SAUTÉE.")
                             step.status = ExecutionStatus.SKIPPED
                             node.status = ExecutionStatus.SKIPPED
+                            skipped_step_ids.append(step.id)
                             node.actual_result = _("Étape ignorée par branchement conditionnel : {}").format(step.execute_if)
                             node.ended_at = time.time()
 
@@ -228,8 +271,9 @@ class Executor:
                                     "source": self.solver.id,
                                     "timestamp": datetime.now().isoformat()
                                 }
-                                if step.is_crucial:
-                                    self._propagate_crucial_variable(step.output_variable_name)
+                                # Pas de propagation RUM : une branche NON PRISE
+                                # ne doit pas mettre en avant un faux « false »
+                                # comme si c'était la donnée qui répond.
 
                             if step.is_crucial:
                                 skipped_crucial_ids.append(step.id)
@@ -304,6 +348,7 @@ class Executor:
                                             error_reason=_("Arrêté par l'utilisateur."),
                                             failure_class=FailureClass.USER_CANCELLED,
                                             material_success_count=material_success_count,
+                                            evidence_success_count=evidence_success_count,
                                             tool_call_count=tool_call_count,
                                             skipped_crucial_ids=list(skipped_crucial_ids))
 
@@ -334,12 +379,20 @@ class Executor:
                         node.error_reason = step.result_context
                         _err_code = _failure_error_code(node)
                         _is_infra = _err_code in INFRA_FAILURE_CODES
+                        # Une cible non prouvee / un desalignement n'est pas une
+                        # panne d'outil : la taxonomie doit le lire (code
+                        # structure, pas une sous-chaine de prose).
+                        _is_alignment = (
+                            str(getattr(step, "tool_name", "") or "")
+                            in _ALIGNMENT_STEP_TOOLS
+                            or is_alignment_failure_code(_err_code)
+                        )
                         _failure_cls = (
                             FailureClass.INFRA_FAILURE
                             if _is_infra
                             else (
                                 FailureClass.ALIGNMENT_FAILURE
-                                if str(getattr(step, "tool_name", "") or "") in _ALIGNMENT_STEP_TOOLS
+                                if _is_alignment
                                 else FailureClass.EXECUTION_FAILURE
                             )
                         )
@@ -377,10 +430,12 @@ class Executor:
                             error_reason=_("Échec à l'étape {} : {}").format(step.id, step.result_context),
                             failure_class=_failure_cls,
                             target_entity="Executor",
+                            error_code=_err_code or None,
                             failure_bundle=getattr(node, "failure_bundle", None),
                             breakout_report=getattr(node, "breakout_report", None),
                             failed_tool=str(getattr(step, "tool_name", "") or "") or None,
                             material_success_count=material_success_count,
+                            evidence_success_count=evidence_success_count,
                             tool_call_count=tool_call_count,
                             skipped_crucial_ids=list(skipped_crucial_ids),
                         )
@@ -397,6 +452,7 @@ class Executor:
                                             error_reason=_("Generation stoppee."),
                                             failure_class=FailureClass.USER_CANCELLED,
                                             material_success_count=material_success_count,
+                                            evidence_success_count=evidence_success_count,
                                             tool_call_count=tool_call_count,
                                             skipped_crucial_ids=list(skipped_crucial_ids))
 
@@ -405,7 +461,12 @@ class Executor:
                         await self._credit_abstract_child(child_solver, True)
                         step.status = ExecutionStatus.SUCCESS
                         if step.type == StepType.TOOL_CALL:
-                            material_success_count += 1
+                            if self._is_material_action(step.tool_name):
+                                material_success_count += 1
+                            else:
+                                # Lecture prouvée : un résultat réel, mais pas
+                                # une action physique (budget/rallonge).
+                                evidence_success_count += 1
                         # Ne pas tronquer l'output pour le contexte final, seule l'affichage dans la trace est modifié
                         step.result_context = execution_output
                         node.status = ExecutionStatus.SUCCESS
@@ -436,6 +497,9 @@ class Executor:
                         # L'AVANT-lecture est appliqué avant exécution (voir plus haut).
                         if step.type == StepType.TOOL_CALL and step.tool_name:
                             await self._apply_step_wait(step, "after")
+                            await self._trace_action_effect(
+                                step, execution_output, supplemental_data
+                            )
 
                         if step.type in [StepType.DIRECT_ANSWER, StepType.ABSTRACT_TASK]:
                             if execution_output:
@@ -451,12 +515,36 @@ class Executor:
                         node.status = ExecutionStatus.FAILED
                         node.actual_result = execution_output
                         node.error_reason = convergence.reason
+                        # Un échec de convergence peut n'être qu'un emballage :
+                        # le résultat de l'action portait déjà un code fermé
+                        # (fournisseur muet, quota). Sans cette lecture, la
+                        # panne d'infra devenait un échec de plan et consommait
+                        # le budget de tentatives (mission 2 : 08:57-08:58).
+                        _conv_err_code = _failure_error_code(node)
+                        _conv_is_infra = _conv_err_code in INFRA_FAILURE_CODES
+                        _conv_is_alignment = (
+                            str(getattr(step, "tool_name", "") or "")
+                            in _ALIGNMENT_STEP_TOOLS
+                            or is_alignment_failure_code(_conv_err_code)
+                        )
+                        node.error_code = _conv_err_code or getattr(node, "error_code", None)
                         node.failure_origin = classify_failure_origin(
-                            FailureClass.CONVERGENCE_FAILURE,
+                            FailureClass.INFRA_FAILURE if _conv_is_infra
+                            else (
+                                FailureClass.ALIGNMENT_FAILURE
+                                if _conv_is_alignment
+                                else FailureClass.CONVERGENCE_FAILURE
+                            ),
                             convergence.reason,
                             tool_name=str(getattr(step, "tool_name", "") or ""),
+                            error_code=_conv_err_code,
                         )
                         node.ended_at = time.time()
+                        # Une panne d'infrastructure ne condamne pas la cible :
+                        # l'alias reste valide pour la tentative suivante.
+                        if not _conv_is_infra:
+                            self._drop_failed_target_alias(step)
+
                         # Tag wait-timeout : les attentes appliquées cette tentative
                         # distinguent "trop court ?" d'un vrai problème d'action.
                         try:
@@ -490,12 +578,21 @@ class Executor:
                             status=ExecutionStatus.FAILED,
                             final_context=final_context,
                             error_reason=_("Divergence détectée à l'étape {} : {}. Piste à évaluer : faire évoluer l'approche de cette étape, ou ajuster l'attente si le délai est plausible. Vérifie aussi une cause en amont si l'indice est ambigu.").format(step.id, convergence.reason),
-                            failure_class=FailureClass.CONVERGENCE_FAILURE,
+                            failure_class=(
+                                FailureClass.INFRA_FAILURE if _conv_is_infra
+                                else (
+                                    FailureClass.ALIGNMENT_FAILURE
+                                    if _conv_is_alignment
+                                    else FailureClass.CONVERGENCE_FAILURE
+                                )
+                            ),
+                            error_code=_conv_err_code or None,
                             target_entity="Executor",
                             failure_bundle=getattr(node, "failure_bundle", None),
                             breakout_report=getattr(node, "breakout_report", None),
                             failed_tool=str(getattr(step, "tool_name", "") or "") or None,
                             material_success_count=material_success_count,
+                            evidence_success_count=evidence_success_count,
                             tool_call_count=tool_call_count,
                             skipped_crucial_ids=list(skipped_crucial_ids),
                         )
@@ -503,15 +600,30 @@ class Executor:
             final_user_text = "\n\n".join([r for r in user_responses if r])
             final_user_text = self._interpolate_text(final_user_text, for_json=False)
 
-            Logger.info("[Executor] 🎉 Fin de traitement : toutes les étapes ont convergé.")
+            # Log honnête : une branche conditionnelle laisse toujours des
+            # étapes sautées. Dire « toutes les étapes ont convergé » était
+            # faux (et masquait les sauts de branche).
+            if skipped_step_ids:
+                Logger.info(
+                    f"[Executor] 🎉 Fin de traitement : étapes exécutées convergées "
+                    f"({len(skipped_step_ids)} sautée(s) par branchement : "
+                    f"{', '.join(skipped_step_ids[:5])})."
+                )
+            else:
+                Logger.info("[Executor] 🎉 Fin de traitement : toutes les étapes ont convergé.")
 
             steps_summary = "\n".join(executed_steps_trace) if executed_steps_trace else _("Aucune étape exécutée.")
             registry_meta = self.solver._get_registry_metadata_view()
             registry_text = self._format_registry_view(registry_meta)
+            skipped_summary = ""
+            if skipped_step_ids:
+                skipped_summary = _("\n\n--- ÉTAPES SAUTÉES (BRANCHEMENT) ---\n")
+                skipped_summary += ", ".join(skipped_step_ids)
 
             final_context = (
                 _("=== RÉSUMÉ DE L'EXÉCUTION ===\n")
                 + steps_summary
+                + skipped_summary
                 + _("\n\n--- REGISTRE (MÉTADONNÉES) ---\n")
                 + registry_text
             )
@@ -523,6 +635,7 @@ class Executor:
                 resolved_data=self.solver.variable_registry,
                 failure_class=None,
                 material_success_count=material_success_count,
+                evidence_success_count=evidence_success_count,
                 tool_call_count=tool_call_count,
                 skipped_crucial_ids=list(skipped_crucial_ids),
             )
@@ -585,6 +698,22 @@ class Executor:
                     trail.append(str(vname))
         except Exception:
             pass
+
+    def _is_material_action(self, tool_name: Any) -> bool:
+        """Vrai si l'outil transforme le monde selon son `kind` déclaré.
+
+        Source unique : `get_tool_kind` (manifeste hôte ou déclaration interne).
+        Aucun nom d'outil en dur ici : un hôte qui ajoute un outil `action`
+        est compté sans que ManAgent le connaisse.
+        """
+        try:
+            tm = getattr(self.solver.runtime_state, "tools_manager", None)
+            if tm is None or not hasattr(tm, "get_tool_kind"):
+                return True
+            return str(tm.get_tool_kind(str(tool_name or ""))).strip() == "action"
+        except Exception:
+            # Lecture impossible : on ne fabrique pas un succès matériel.
+            return False
 
     def _wait_placement(self, tool_name: Any) -> str:
         """Où l'attente D3 s'applique : AVANT si lecture (laisser arriver),
@@ -815,10 +944,16 @@ class Executor:
             return best[1], best[2]
         return None, None
 
-    def _interpolate_text(self, text: str, for_json: bool = False) -> str:
+    def _interpolate_text(self, text: str, for_json: bool = False, for_condition: bool = False) -> str:
         """
         Remplace les références $@_nom et @$_nom dans le texte par la valeur de la variable.
         Pour les virtual_assets, hydrate l'asset en texte brut ou JSON base64 agnostique.
+
+        `for_condition` produit un LITTÉRAL Python sûr (chaîne échappée via
+        `repr`, booléens nus, sentinelle non scalaire). Une valeur de donnée
+        peut contenir `—`, des guillemets ou un saut de ligne : interpolée
+        telle quelle dans `execute_if`, elle cassait la syntaxe
+        (« invalid character '—' ») au lieu d'être simplement comparée.
         """
         if not text:
             return text
@@ -826,6 +961,8 @@ class Executor:
             var_name = match.group(2)
             matched_key, entry = self._find_var_in_registry(var_name)
             if entry is not None:
+                if for_condition:
+                    return self._condition_literal(matched_key or var_name, entry)
                 value = entry.get("value")
                 var_type = entry.get("type")
 
@@ -868,12 +1005,47 @@ class Executor:
                     else:
                         return str(value)
 
-            if not for_json:
+            if not for_json and not for_condition:
                 # Dans un contexte textuel / prompt / goal, conserver la référence intacte
                 return match.group(0)
             return f"__UNKNOWN_VAR_{var_name}__"
 
         return re.sub(r'(\$@_|@\$_)([a-zA-Z0-9_-]+)', replace_var, text)
+
+    @staticmethod
+    def _condition_literal(var_key: str, entry: Any) -> str:
+        """Rend une variable de registre sous forme de littéral Python sûr.
+
+        - booléen / canal `bool_` → `True` / `False` (jamais la chaîne, sinon
+          `bool("false")` vaudrait vrai) ;
+        - nombre → littéral numérique ;
+        - dict/liste/asset → sentinelle `__NONSCALAR__` (traduite en `False`
+          par l'évaluateur, jamais une exception) ;
+        - texte libre → `repr()` : guillemets, `—`, sauts de ligne et
+          antislashs sont échappés et ne cassent plus la condition.
+        """
+        value = entry.get("value") if isinstance(entry, dict) else entry
+        var_type = entry.get("type") if isinstance(entry, dict) else None
+
+        if value is None:
+            return "None"
+        if var_type == "asset" or isinstance(value, ToolOutputDataAsset):
+            return "__NONSCALAR__"
+        if isinstance(value, (dict, list, tuple, set)):
+            return "__NONSCALAR__"
+        if isinstance(value, bool):
+            return "True" if value else "False"
+        if isinstance(value, (int, float)):
+            return repr(value)
+
+        text = str(value)
+        # Un texte exactement "true"/"false" (quelle que soit la casse) est un
+        # booléen : conserve la sémantique historique d'un `$@_data_...` nu,
+        # sans qu'un "false" devienne truthy parce qu'il est non vide.
+        low = text.strip().lower()
+        if low in ("true", "false"):
+            return "True" if low == "true" else "False"
+        return repr(text)
 
     def _target_consumer_keys(self, tool_name: str) -> set:
         """Parametres consommateurs declares par le contrat de l'outil."""
@@ -1341,6 +1513,16 @@ class Executor:
 
             if tool_error_reason is not None and not isinstance(tool_error_reason, str):
                 tool_error_reason = str(tool_error_reason)
+            # Le code ferme publie par l'outil est conserve sur le noeud : sans
+            # lui, un refus de cible redevient une « panne d'outil » au moment
+            # de la taxonomie, et la leçon est adressee a la mauvaise entite.
+            if node is not None and str(is_success_flag).strip().lower() == "false":
+                try:
+                    _payload_code = _error_code_of(parsed_result)
+                except Exception:
+                    _payload_code = ""
+                if _payload_code:
+                    node.error_code = _payload_code
             if (
                 tool_error_reason
                 and parsed_result.get("dispatched") is False
@@ -1382,7 +1564,11 @@ class Executor:
             step_data_id = f"data_{step.id}"
 
             bool_entry = {
-                "value": is_success_flag,
+                # Statut PROVISOIRE : tant que les gates de cible n'ont pas
+                # statue, l'etape n'est pas validee. Une etape refusee par la
+                # preuve ne doit jamais laisser un `bool_<step>` a true (vecu :
+                # bool_step_3-00031 valait true sur une etape echouee).
+                "value": "false",
                 "description": _("Statut d'exécution de l'étape {} ({})").format(step.id, step.tool_name),
                 "source": self.solver.id,
                 "timestamp": datetime.now().isoformat()
@@ -1526,6 +1712,13 @@ class Executor:
                             source=str(step.tool_name or ""),
                         )
                         if _gate_err:
+                            if node is not None:
+                                try:
+                                    _gate_code = _error_code_of(_gate_err)
+                                except Exception:
+                                    _gate_code = ""
+                                if _gate_code:
+                                    node.error_code = _gate_code
                             return False, "", str(
                                 _gate_err.get("message")
                                 or _gate_err.get("error_reason")
@@ -1549,6 +1742,12 @@ class Executor:
                     ).format(_alias, e)
                 if _bind_err:
                     return False, "", _bind_err
+
+            # --- 1e. Le statut n'est publie qu'APRES tous les gates.
+            # Tout retour d'echec ci-dessus laisse donc `bool_<step>` a false :
+            # un refus de preuve ne peut plus se lire comme un succes.
+            bool_entry["value"] = is_success_flag
+            self.solver.variable_registry[step_bool_id] = bool_entry
 
             # --- 2. Description de données : dire ce qu'EST la donnée (pas d'où elle vient).
             if actual_data is not None:
@@ -1706,6 +1905,59 @@ class Executor:
     # ARBITRAGE CHANGEMENT-MONDE (P2, borné : 1 par step)
     # =====================================================
 
+    async def _trace_action_effect(
+        self, step, execution_output: Any, supplemental_data: Any = None
+    ) -> None:
+        """Trace honnete de l'effet quand `await_change` a ete demande.
+
+        Aucun validateur semantique par etape : on lit les `changing_effects`
+        DECLARES par le contrat. L'effet n'est `effect_observed` que si TOUS
+        les effets declares sont presents dans la sortie ; sinon
+        `effect_unverified` avec la liste `missing`. Jamais bloquant : le futur
+        system1 suivra la convergence en continu.
+        """
+        try:
+            args = getattr(step, "get_parsed_args", None) or {}
+            if not isinstance(args, dict) or "await_change" not in args:
+                return
+            if args.get("await_change") in (False, None):
+                return
+            tool_name = str(getattr(step, "tool_name", "") or "")
+            tm = getattr(self.solver.runtime_state, "tools_manager", None)
+            effects: List[str] = []
+            if tm is not None and hasattr(tm, "get_tool_changing_effects"):
+                effects = list(tm.get_tool_changing_effects(tool_name) or [])
+            # Recherche textuelle bornee : on n'encode pas deux fois un gros
+            # output (image base64) juste pour y chercher un signal declare.
+            chunks = []
+            for value in (execution_output, supplemental_data):
+                if value is None:
+                    continue
+                chunks.append(
+                    value if isinstance(value, str)
+                    else json.dumps(value, ensure_ascii=False, default=str)
+                )
+            payload = " ".join(chunks).lower()
+            observed = [e for e in effects if str(e).lower() in payload]
+            missing = [e for e in effects if e not in observed]
+            # Strict : un effet partiellement observe n'est pas un effet
+            # observe. On publie ce qui manque au lieu de le taire.
+            state = (
+                "effect_observed"
+                if effects and not missing
+                else "effect_unverified"
+            )
+            Logger.event(
+                state,
+                step_id=getattr(step, "id", None),
+                tool=tool_name,
+                declared=effects[:12],
+                observed=observed[:12],
+                missing=missing[:12],
+            )
+        except Exception:
+            return
+
     async def _arbitrate_no_change(self, step) -> Optional[Tuple[bool, str]]:
         """Arbitre orienté après `no_world_change_detected`.
 
@@ -1780,7 +2032,17 @@ class Executor:
             Logger.info(f"[Executor] [Analyse Rigide] Évaluation déterministe pour l'outil '{step.tool_name}'...")
             raw_flag = getattr(node, "raw_success_flag", None) if node else None
             expected = (step.expected_result or "true")
-            is_valid, rigid_reason = self._verify_rigid_outcome(expected, actual_result, supplemental_data, raw_success_flag=raw_flag)
+            # Le code fermé de l'échec est lu sur le MÊME nœud que le drapeau :
+            # un refus de ciblage porte sa preuve dans le code, pas dans le texte.
+            error_code = _failure_error_code(node) if node else ""
+            is_valid, rigid_reason = self._verify_rigid_outcome(
+                expected,
+                actual_result,
+                supplemental_data,
+                raw_success_flag=raw_flag,
+                error_code=error_code,
+                tool_name=getattr(step, "tool_name", "") or "",
+            )
             return ConvergenceDecision(is_convergent=is_valid, reason=rigid_reason)
 
         # Tâche abstraite dont l'action a échoué : refus déterministe, pas
@@ -1795,8 +2057,53 @@ class Executor:
         structured_status = "OK" if action_success is True else None
         return await self._evaluate_semantic_convergence(step, actual_result, tool_status=structured_status)
 
-    def _text_reports_absence(self, text: Optional[str]) -> bool:
-        """Détecte un constat d'absence (rien trouvé / pas visible).
+    # Outils dont la sortie est une DONNÉE ou une ANALYSE libre : une
+    # conclusion négative y est un résultat valide, jamais un « élément
+    # absent ». Le contrôle d'absence ne doit pas s'y appliquer.
+    _ABSENCE_EXEMPT_TOOLS = frozenset({
+        "llm_analyze_data",
+        "llm_analyze_multi_data",
+        "tool_manager",
+        "analyze_data",
+        "load_literal_data",
+        "extract_json_value",
+        "execute_skill",
+        "direct_answer",
+    })
+
+    # On ne scanne pas un rapport entier : un constat d'absence pertinent
+    # est en tête de sortie (« Aucun filtre visible »). Au-delà de cette
+    # fenêtre, un « aucun élément » peut être une phrase de conclusion.
+    _ABSENCE_VERDICT_WINDOW = 1200
+
+    _ABSENCE_MARKERS = (
+        "aucun filtre",
+        "aucune lunette",
+        "aucun élément",
+        "aucun element",
+        "n'est visible",
+        "ne sont visibles",
+        "pas visible",
+        "pas visibles",
+        "introuvable",
+        "non présent",
+        "non present",
+        "n'est donc pas présent",
+        "aucune recherche",
+        "not visible",
+        "not present",
+        "not found",
+        "no filter",
+        "no sunglasses",
+        "no products",
+        "no results",
+        "no element",
+        "nothing visible",
+        "nothing found",
+    )
+
+    def _absence_marker(self, text: Optional[str]) -> Optional[Tuple[str, int, str]]:
+        """Retourne (marqueur, offset, extrait) du premier constat d'absence.
 
         Cas Amazon 0101 : l'outil rendait result=true avec
         "Aucun filtre visible" ou "Aucune lunette visible".
@@ -1804,36 +2111,55 @@ class Executor:
         clairement que l'élément cherché est absent.
         Volontairement strict : on ne vise que la perception /
         recherche d'éléments, pas les comptages (0 erreur = succès).
+        La recherche est bornée au début de la sortie : une conclusion
+        négative en fin de rapport ne doit pas passer pour un élément
+        manquant (mission 18f05528, 01/12/2026).
         """
         if not text:
+            return None
+        snippet = text.strip()
+        window = snippet[: self._ABSENCE_VERDICT_WINDOW]
+        low = window.lower()
+        for marker in self._ABSENCE_MARKERS:
+            idx = low.find(marker)
+            if idx >= 0:
+                start = max(0, idx - 40)
+                end = min(len(window), idx + len(marker) + 40)
+                excerpt = window[start:end].replace("\n", " ").strip()
+                return marker, idx, excerpt
+        return None
+
+    def _text_reports_absence(self, text: Optional[str]) -> bool:
+        """Vrai si le texte porte un constat d'absence explicite.
+
+        Attention : ce n'est PAS un verdict métier. L'appelant doit d'abord
+        vérifier `_absence_scope_allows(tool_name)` ; sinon une conclusion
+        négative d'analyse (« aucun élément ne permet de relier A à B ») est
+        lue à tort comme un échec.
+        """
+        return self._absence_marker(text) is not None
+
+    def _absence_scope_allows(self, tool_name: Any) -> bool:
+        """Le contrôle d'absence s'applique-t-il à la sortie de cet outil ?
+
+        Il vise les outils de perception / recherche d'éléments. Les outils
+        d'analyse, d'injection littérale et d'action produisent une donnée
+        ou un effet, pas un verdict de présence : on ne les scanne jamais.
+        """
+        name = str(tool_name or "").strip()
+        if not name:
+            return True
+        if name in self._ABSENCE_EXEMPT_TOOLS:
             return False
-        low = text.strip().lower()
-        markers = [
-            "aucun filtre",
-            "aucune lunette",
-            "aucun élément",
-            "aucun element",
-            "n'est visible",
-            "ne sont visibles",
-            "pas visible",
-            "pas visibles",
-            "introuvable",
-            "non présent",
-            "non present",
-            "n'est donc pas présent",
-            "aucune recherche",
-            "not visible",
-            "not present",
-            "not found",
-            "no filter",
-            "no sunglasses",
-            "no products",
-            "no results",
-            "no element",
-            "nothing visible",
-            "nothing found",
-        ]
-        return any(m in low for m in markers)
+        try:
+            tm = getattr(self.solver.runtime_state, "tools_manager", None)
+            if tm is not None and hasattr(tm, "get_tool_kind"):
+                kind = str(tm.get_tool_kind(name)).strip().lower()
+                if kind == "action":
+                    return False
+        except Exception:
+            pass
+        return True
 
     @staticmethod
     def _format_tool_output(is_success_flag: str, actual_data: Any, error_reason: Optional[str]) -> str:
@@ -1855,7 +2181,15 @@ class Executor:
             error_reason or _("Échec de l'outil ({})").format(is_success_flag)
         )
 
-    def _verify_rigid_outcome(self, expected: str, actual: str, supplemental_data: Optional[str] = None, raw_success_flag: Optional[str] = None) -> Tuple[bool, str]:
+    def _verify_rigid_outcome(
+        self,
+        expected: str,
+        actual: str,
+        supplemental_data: Optional[str] = None,
+        raw_success_flag: Optional[str] = None,
+        error_code: str = "",
+        tool_name: str = "",
+    ) -> Tuple[bool, str]:
         expected_clean = (expected or "").strip().lower()
 
         if expected_clean == "any":
@@ -1864,11 +2198,43 @@ class Executor:
             # qui répond « non »), pas un échec de plan. Les vrais échecs
             # d'infrastructure (args invalides, JSON, exception) avortent AVANT
             # la convergence et ne passent donc jamais par ici.
+            #
+            # Exception : un refus de CIBLAGE (code de la famille fermée) n'est
+            # pas une valeur à brancher. Le producteur n'a rien produit, donc
+            # la donnée que l'étape suivante attend n'existe pas : accepter
+            # reviendrait à compter un succès matériel vide et à laisser le
+            # consommateur casser plus loin (mission Paint 01/12/2026).
+            if (
+                is_alignment_failure_code(error_code)
+                and raw_success_flag is not None
+                and str(raw_success_flag).strip().lower() == "false"
+            ):
+                return False, _(
+                    "Rejet matériel : l'outil a refusé le ciblage ({}). "
+                    "'any' accepte une valeur, jamais l'absence de valeur produite."
+                ).format(str(error_code).strip().upper())
+            actual_clean = (actual or "").strip().lower()
+            # Un `any` accepte une VALEUR (même négative), jamais un ÉCHEC de
+            # production. Un outil qui renvoie result=false SANS donnée produit
+            # une sortie d'erreur ("Erreur : ...") : il n'y a rien à brancher.
+            # Sans ce garde-fou, un producteur en échec restait « validé » et
+            # l'étape aval consommait une variable jamais produite (mission
+            # CondiFlow 01/12/2026 : `llm_analyze_multi_data` ->
+            # « Variable(s) introuvable(s) : data_desc_lll » absorbé par `any`,
+            # puis `$@_data_desc_lll` non résolu dans la réponse finale).
+            if (
+                str(raw_success_flag or "").strip().lower() == "false"
+                and (actual_clean.startswith("erreur") or actual_clean.startswith("error"))
+            ):
+                return False, _(
+                    "Rejet matériel : l'outil a échoué sans produire de valeur "
+                    "(sortie d'erreur). 'any' accepte une valeur, jamais un "
+                    "échec de production."
+                )
             if raw_success_flag is not None and str(raw_success_flag).strip():
                 return True, _("Convergence acceptée : 'any' accepte la valeur retournée (statut outil : {}).").format(
                     str(raw_success_flag).strip().lower()
                 )
-            actual_clean = (actual or "").strip().lower()
             if actual_clean.startswith("erreur") or actual_clean.startswith("error"):
                 return False, _("Rejet matériel : L'outil a renvoyé une erreur non structurée, même si le plan acceptait toute valeur ('any').")
             return True, _("Convergence acceptée : Le plan accepte toute valeur de retour pour traitement conditionnel ultérieur.")
@@ -1880,10 +2246,15 @@ class Executor:
             flag_clean = raw_success_flag.strip().lower()
             if flag_clean in ["true", "false"]:
                 if expected_clean == flag_clean:
-                    if expected_clean == "true":
-                        combined = f"{actual or ''} {supplemental_data or ''}"
-                        if self._text_reports_absence(combined):
-                            reason = _("Absence détectée : l'outil dit 'true' mais le texte dit que l'élément est absent. Raison : {}").format((supplemental_data or actual or "")[:300])
+                    if expected_clean == "true" and self._absence_scope_allows(tool_name):
+                        probe = actual if (actual or "").strip() else (supplemental_data or "")
+                        match = self._absence_marker(probe)
+                        if match:
+                            marker, offset, excerpt = match
+                            reason = _(
+                                "Absence détectée : l'outil dit 'true' mais le texte dit que "
+                                "l'élément est absent (marqueur '{}', offset {}, extrait : « {} »)."
+                            ).format(marker, offset, excerpt)
                             return False, reason
                     return True, _("Validation stricte réussie.")
                 else:
@@ -1893,10 +2264,15 @@ class Executor:
                     return False, reason
 
         actual_clean = actual.strip().lower()
-        if expected_clean == "true":
-            combined = f"{actual or ''} {supplemental_data or ''}"
-            if self._text_reports_absence(combined):
-                reason = _("Absence détectée : le texte dit que l'élément est absent. Raison : {}").format((supplemental_data or actual or "")[:300])
+        if expected_clean == "true" and self._absence_scope_allows(tool_name):
+            probe = actual if (actual or "").strip() else (supplemental_data or "")
+            match = self._absence_marker(probe)
+            if match:
+                marker, offset, excerpt = match
+                reason = _(
+                    "Absence détectée : le texte dit que l'élément est absent "
+                    "(marqueur '{}', offset {}, extrait : « {} »)."
+                ).format(marker, offset, excerpt)
                 return False, reason
         if expected_clean == actual_clean or (expected_clean == "true" and not actual_clean.startswith("erreur") and not actual_clean.startswith("error")):
             return True, _("Validation stricte réussie.")
@@ -2068,17 +2444,72 @@ class Executor:
             )
         return parsed
 
-    def _normalize_condition(self, expr: str) -> str:
+    @staticmethod
+    def _split_quoted_segments(expr: str) -> List[Tuple[bool, str]]:
+        """Découpe `expr` en segments (est_dans_guillemets, texte).
+
+        Nécessaire pour ne normaliser que le CODE de la condition : un `!`,
+        un `&&` ou le mot `true` à l'intérieur d'une chaîne de données ne
+        doivent jamais être réécrits. Les échappements (`\\'`, `\\"`) sont
+        respectés.
+        """
+        segments: List[Tuple[bool, str]] = []
+        buf: List[str] = []
+        i = 0
+        n = len(expr)
+        while i < n:
+            char = expr[i]
+            if char in ("'", '"'):
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                quote = char
+                quoted = [char]
+                i += 1
+                while i < n:
+                    ch = expr[i]
+                    quoted.append(ch)
+                    if ch == "\\" and i + 1 < n:
+                        quoted.append(expr[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    if ch == quote:
+                        break
+                segments.append((True, "".join(quoted)))
+                continue
+            buf.append(char)
+            i += 1
+        if buf:
+            segments.append((False, "".join(buf)))
+        return segments
+
+    @staticmethod
+    def _normalize_unquoted_condition(code: str) -> str:
         import re
-        expr = expr.replace('!=', '___NEQ___')
-        expr = expr.replace('&&', ' and ')
-        expr = expr.replace('||', ' or ')
-        expr = expr.replace('!', ' not ')
-        expr = re.sub(r'\bAND\b', ' and ', expr, flags=re.IGNORECASE)
-        expr = re.sub(r'\bOR\b', ' or ', expr, flags=re.IGNORECASE)
-        expr = re.sub(r'\bNOT\b', ' not ', expr, flags=re.IGNORECASE)
-        expr = expr.replace('___NEQ___', '!=')
-        return expr
+        code = code.replace('!=', '___NEQ___')
+        code = code.replace('&&', ' and ')
+        code = code.replace('||', ' or ')
+        code = code.replace('!', ' not ')
+        code = re.sub(r'\bAND\b', ' and ', code, flags=re.IGNORECASE)
+        code = re.sub(r'\bOR\b', ' or ', code, flags=re.IGNORECASE)
+        code = re.sub(r'\bNOT\b', ' not ', code, flags=re.IGNORECASE)
+        code = re.sub(r'\btrue\b', 'True', code, flags=re.IGNORECASE)
+        code = re.sub(r'\bfalse\b', 'False', code, flags=re.IGNORECASE)
+        code = code.replace('___NEQ___', '!=')
+        return code
+
+    def _normalize_condition(self, expr: str) -> str:
+        """Normalise les opérateurs de condition SANS toucher aux littéraux.
+
+        Les valeurs interpolées sont désormais des chaînes Python (voir
+        `_condition_literal`) : réécrire `!`, `AND` ou `true` à l'intérieur
+        d'un guillemet corromprait la donnée comparée.
+        """
+        return "".join(
+            text if is_quoted else self._normalize_unquoted_condition(text)
+            for is_quoted, text in self._split_quoted_segments(expr)
+        )
 
     def _build_failure_trace(self, executed_steps_trace: List[str], current_step: PlanStep, failure_type: str, details: str, observation: Any = None) -> str:
         trace_lines = []
@@ -2106,10 +2537,6 @@ class Executor:
             trace_lines.append("")
             trace_lines.append("👁️ CE QUE LA PERCEPTION A RÉELLEMENT VU :")
             trace_lines.extend(perception)
-
-        control_hint = self._control_char_failure_hint(current_step)
-        if control_hint:
-            trace_lines.append(f"- ⚠️ {control_hint}")
 
         trace_lines.append("")
         trace_lines.append("============================================")
@@ -2161,43 +2588,18 @@ class Executor:
             lines.append(f"- {label} : {text}")
         return lines
 
-    @staticmethod
-    def _control_char_failure_hint(step: Any) -> str:
-        """Signale un `\\n` encodé dans un texte (tape un caractère, ne valide pas)."""
-        try:
-            args = json.loads(str(getattr(step, "tool_args_json", "") or "{}"))
-        except Exception:
-            return ""
-        if not isinstance(args, dict):
-            return ""
-        if str(args.get("mode") or "").strip().lower() != "text":
-            return ""
-        text = args.get("text")
-        if not isinstance(text, str):
-            return ""
-        found = [name for name, char in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t")) if char in text]
-        if not found:
-            return ""
-        return (
-            f"l'argument 'text' contient {', '.join(found)} : ces caractères sont "
-            "tapés littéralement, ils ne valident pas la saisie. Une frappe par "
-            "appel ; utilisez un step `mode=key` (ex. key=enter)."
-        )
-
     def _evaluate_condition(self, condition_raw: str) -> bool:
         import ast
         import operator
         import re
 
-        interpolated = self._interpolate_text(condition_raw, for_json=False)
+        interpolated = self._interpolate_text(condition_raw, for_json=False, for_condition=True)
 
         if "__UNKNOWN_VAR_" in interpolated:
             Logger.debug(f"[Executor] Condition contient une variable inconnue, évaluée à False : {condition_raw}")
             return False
 
         interpolated = interpolated.replace(_("[Action ignorée]"), "False")
-        interpolated = re.sub(r'\btrue\b', 'True', interpolated, flags=re.IGNORECASE)
-        interpolated = re.sub(r'\bfalse\b', 'False', interpolated, flags=re.IGNORECASE)
         interpolated = self._normalize_condition(interpolated)
 
         Logger.debug(f"[Executor] Évaluation de la condition normalisée : '{interpolated}'")
@@ -2216,6 +2618,8 @@ class Executor:
                 if isinstance(node, ast.Constant):
                     return node.value
                 elif isinstance(node, ast.Name):
+                    if node.id == "__NONSCALAR__":
+                        return _NONSCALAR
                     return node.id
                 elif isinstance(node, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
                     # Variable non scalaire interpolée (dict/ligne JSON) :

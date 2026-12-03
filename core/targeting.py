@@ -45,6 +45,7 @@ from core.target_contract import (
     ProbeSpec,
     TargetContract,
 )
+from core.target_invariants import drop_inline_binary
 from core.target_kind import filter_candidates, mismatch_message
 from core.target_occlusion import declared_occlusion
 from core.target_ingress import (
@@ -152,6 +153,10 @@ class ProbeRecord:
     ok: bool = False
     message: str = ""
     produced_keys: List[str] = field(default_factory=list)
+    # Resume borne des faits BRUTS de la sonde (scalaires de premier niveau).
+    # Sans cela, un fait comme un proprietaire de frame ou une portee declaree
+    # etait jete et le selecteur ne pouvait pas le lire.
+    payload_summary: Dict[str, Any] = field(default_factory=dict)
 
     def as_prompt(self) -> Dict[str, Any]:
         return {
@@ -161,6 +166,7 @@ class ProbeRecord:
             "ok": self.ok,
             "message": self.message[:300],
             "produced_keys": list(self.produced_keys[:40]),
+            "payload": dict(self.payload_summary),
         }
 
 
@@ -421,6 +427,10 @@ class VerificationOutcome:
     # Faits d'occultation calcules (vide si rien de notable) : publies dans
     # la trace pour que le rejeu montre POURQUOI un match a ete refuse.
     coverage: Dict[str, Any] = field(default_factory=dict)
+    # L'hote ne fournit AUCUNE preuve exploitable (ni metadonnee, ni media).
+    # Ce n'est pas un doute du modele : c'est une capacite manquante, traitee
+    # comme terminale au lieu de rejouer une inspection sterile.
+    capability_missing: bool = False
 
     @property
     def matches(self) -> bool:
@@ -439,6 +449,8 @@ class VerificationOutcome:
         }
         if self.coverage:
             out["coverage"] = self.coverage
+        if self.capability_missing:
+            out["capability_missing"] = True
         return out
 
 
@@ -446,6 +458,45 @@ def _payload_data(payload: Any) -> Any:
     if isinstance(payload, dict) and "data" in payload:
         return payload.get("data")
     return payload
+
+
+def _payload_summary(
+    payload: Any, *, max_items: int = 16, max_chars: int = 240
+) -> Dict[str, Any]:
+    """Resume generique et borne des faits d'une sonde.
+
+    Aucun nom de champ n'est suppose : on publie les scalaires de premier
+    niveau (tronques) et, pour les structures, leur type et leur taille. Le
+    selecteur voit ainsi les faits declares par l'hote sans recevoir le
+    payload complet.
+    """
+    data = _payload_data(payload)
+    if not isinstance(data, dict):
+        if isinstance(data, (list, tuple)):
+            return {"_type": type(data).__name__, "_size": len(data)}
+        if data is None:
+            return {}
+        return {"_value": str(data)[:max_chars]}
+    out: Dict[str, Any] = {}
+    for key, value in list(data.items())[:max_items]:
+        name = str(key)[:80]
+        if isinstance(value, str):
+            # Un binaire inline (crop, capture) n'est jamais tronque : tronque,
+            # il est illisible comme image et coute quand meme des tokens.
+            # On publie sa taille et son omission ; les octets restent dans le
+            # canal media quand l'hote les a declares.
+            safe = drop_inline_binary(value)
+            if isinstance(safe, dict):
+                out[name] = safe
+            else:
+                out[name] = value[:max_chars]
+        elif isinstance(value, (int, float, bool)) or value is None:
+            out[name] = value
+        elif isinstance(value, (dict, list, tuple)):
+            out[name] = {"type": type(value).__name__, "size": len(value)}
+        else:
+            out[name] = {"type": type(value).__name__}
+    return out
 
 
 def _media_ref(asset: Any) -> MediaRef:
@@ -554,6 +605,38 @@ def effective_reliability(
     return DEFAULT_RELIABILITY
 
 
+def _media_for_target(
+    world: Optional["ObservedWorld"], entry: Any, limit: int = 4
+) -> List[Any]:
+    """Medias a joindre au verificateur, sans dependre d'une declaration omise.
+
+    Un media present dans le monde est une preuve REELLE : le refuser parce
+    que le contrat n'a pas liste `image` privait le verificateur de toute
+    preuve visuelle. On privilegie le media dont l'identite (URI/nom, champs
+    du protocole cerveau) correspond a la cible ; sinon on joint les medias
+    disponibles, dans l'ordre recu, dans une borne explicite.
+    """
+    if world is None:
+        return []
+    media = [
+        item
+        for item in (getattr(world, "media", []) or [])
+        if getattr(item, "asset", None) is not None
+    ]
+    if not media:
+        return []
+    key = str(getattr(entry, "local_name", "") or "").strip().lower()
+    matched: List[Any] = []
+    if key:
+        for item in media:
+            uri = str(getattr(item, "uri", "") or "").strip().lower()
+            name = str(getattr(item, "name", "") or "").strip().lower()
+            if key in (uri, name):
+                matched.append(item)
+    chosen = matched or media
+    return [item.asset for item in chosen[: max(1, int(limit))]]
+
+
 def _declared_evidence(disclosure: Optional[DisclosureSpec]) -> Tuple[str, ...]:
     if disclosure is not None and disclosure.evidence:
         return tuple(disclosure.evidence)
@@ -578,7 +661,7 @@ def build_target_evidence(
         "attributes": _trim_attributes(attributes),
     }
     caps = set(_declared_evidence(disclosure))
-    if "image" in caps and world is not None:
+    if world is not None and getattr(world, "media", None):
         media = [
             {"uri": m.uri, "mime": m.mime, "name": m.name}
             for m in getattr(world, "media", []) or []
@@ -836,6 +919,7 @@ async def _run_probe(
         "raw": world.raw,
     }
     payload, media_assets = extract_media_assets(tools_mgr, probe.tool, payload)
+    payload_summary = _payload_summary(payload)
     if registry is not None and contract is not None and isinstance(payload, dict):
         payload, _count = project_target_payload(
             registry, contract, payload, register=True
@@ -877,6 +961,7 @@ async def _run_probe(
         ok=not failed,
         message=message,
         produced_keys=produced_keys,
+        payload_summary=payload_summary,
     ), None
 
 
@@ -1135,11 +1220,13 @@ async def _verify_target(
     scope = str(getattr(entry, "scope", "") or "")
     local_name = str(getattr(entry, "local_name", "") or "")
     reliability = effective_reliability(disclosure, contract, scope)
-    caps = set(_declared_evidence(disclosure))
     description = str(getattr(entry, "description", "") or "").strip()
     attributes = getattr(entry, "attributes", {}) or {}
+    # Un media present est une preuve reelle : on ne la cache pas derriere une
+    # declaration d'evidence qui peut etre incomplete cote hote.
+    available_media = _media_for_target(world, entry)
+    has_image = bool(available_media)
     has_meta = bool(description or attributes)
-    has_image = "image" in caps and world is not None and bool(world.media)
 
     if not has_meta and not has_image:
         return VerificationOutcome(
@@ -1150,6 +1237,7 @@ async def _verify_target(
             reliability=reliability,
             verified=False,
             local_name=local_name,
+            capability_missing=True,
         )
 
     # Occultation declaree : l'hote affirme qu'une cible est cachee ou qu'elle
@@ -1189,7 +1277,7 @@ async def _verify_target(
         evidence=evidence,
         verifier_hint=verifier_hint,
     )
-    media_assets = world.media_assets() if has_image else None
+    media_assets = available_media or None
     try:
         verdict = await llm.generate_structured(
             prompt=prompt,
@@ -1675,6 +1763,46 @@ async def resolve_target(
                         getattr(_entry, "description", "") or _key
                     )[:120]
                     if _outcome.verdict == "uncertain":
+                        if getattr(_outcome, "capability_missing", False):
+                            # Capacite manquante DECLAREE par le monde (aucune
+                            # preuve disponible) : rejouer une inspection ne
+                            # peut pas la fabriquer. Refus terminal structure,
+                            # pas une boucle de doutes.
+                            return TargetingResult(
+                                kind="none",
+                                world=world,
+                                error_code="TARGET_CAPABILITY_MISSING",
+                                error_message=_(
+                                    "Cible '{label}' non verifiable : l'hote ne "
+                                    "fournit aucune preuve exploitable ({why})."
+                                ).format(
+                                    label=_label,
+                                    why=_outcome.reason
+                                    or _("preuves insuffisantes"),
+                                ),
+                                reason=_outcome.reason,
+                                warnings=warnings,
+                                verification=verification_trace,
+                                verifications=verifications,
+                                gate_status=proof_status(_outcome),
+                            )
+                        if strict and anchor_is_locator:
+                            # LOCALISATEUR REVERSIBLE : la cible sert a
+                            # localiser (inspection, producteur), pas a lier
+                            # une action irreversible. Le doute est trace et
+                            # le selecteur continue ; le producteur rendra des
+                            # candidates fraiches.
+                            warnings.append(
+                                _(
+                                    "Localisateur '{label}' accepte sous reserve "
+                                    "(reversible) : {why}"
+                                ).format(
+                                    label=_label,
+                                    why=_outcome.reason
+                                    or _("preuves insuffisantes"),
+                                )
+                            )
+                            break
                         if strict:
                             # Une cible liee/actionnee exige une preuve
                             # positive. Le doute n'autorise jamais l'action.
@@ -1892,11 +2020,14 @@ async def resolve_target(
             message = _(
                 "Aucune cible sure pour « {q} » : aucune devinette."
             ).format(q=question[:120])
+        # Refus honnete du selecteur : la cible n'existe pas (ou pas encore)
+        # dans le monde observable. Ce n'est ni une ancre non supportee, ni une
+        # panne d'outil. Le code ferme doit le dire sans ambiguite.
         return TargetingResult(
             kind="none",
             reason=reason,
             world=world,
-            error_code="TARGET_ANCHOR_UNSUPPORTED",
+            error_code="TARGET_NOT_FOUND",
             error_message=message,
             warnings=warnings,
             verification=verification_trace,

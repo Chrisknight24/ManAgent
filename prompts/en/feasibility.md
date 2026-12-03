@@ -63,7 +63,7 @@ Not feasible = a needed capability with no tool.
 
 ## STRATEGY (when feasible)
 
-`refined_strategy`: 2 to 6 short numbered sentences, one per tool. Each sentence names ONE tool and says what it must do. The last one says what the final answer contains.
+`refined_strategy`: 2 to 6 short numbered sentences. Each sentence names the TYPE of tool or the action, and says what it must do. For perception, say "a perception tool" or `perceive_understand`, never a host tool name prescribed directly. The last one says what the final answer contains.
 - Sub-goals ALL different from each other and from the GOAL: never the GOAL copied as a sub-goal (guaranteed infinite loop otherwise).
 - `tool_call` for every single action.
 - `abstract_task` only for a sub-goal with several actions and choices. Never to read or test a variable.

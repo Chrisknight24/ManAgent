@@ -99,7 +99,8 @@ class ToolsManager(Entity):
                     },
                     "required": ["data"]
                 },
-                capabilities=["extraire des valeurs depuis un JSON"]
+                capabilities=["extraire des valeurs depuis un JSON"],
+                kind="utility",
             )
 
             self.register_internal_tool(
@@ -129,7 +130,8 @@ class ToolsManager(Entity):
                     "analyser le contenu d'une image, photo, capture d'écran ou schéma visuel avec un LLM multimodal (vision)",
                     "analyser des documents PDF et pièces jointes multimédias",
                     "effectuer de la reconnaissance visuelle, OCR et extraction sur des images"
-                ]
+                ],
+                kind="perception",
             )
 
             self.register_internal_tool(
@@ -160,7 +162,8 @@ class ToolsManager(Entity):
                     "comparer plusieurs variables entre elles",
                     "analyser conjointement plusieurs sources de données",
                     "calculer une différence ou une cohérence entre deux variables ou plus"
-                ]
+                ],
+                kind="perception",
             )
 
             self.register_internal_tool(
@@ -184,7 +187,8 @@ class ToolsManager(Entity):
                     "exécuter un skill composite",
                     "lancer une automatisation de flux déterministe",
                     "exécuter une compétence qualifiée"
-                ]
+                ],
+                kind="action",
             )
 
             self.register_internal_tool(
@@ -224,7 +228,8 @@ class ToolsManager(Entity):
                 capabilities=[
                     "lire le monde via un outil externe puis le faire comprendre par LLM",
                     "extraire une valeur précise (identifiant, nombre, oui/non) d'une perception",
-                ]
+                ],
+                kind="perception",
             )
 
             self.register_internal_tool(
@@ -262,7 +267,8 @@ class ToolsManager(Entity):
                 capabilities=[
                     "voir puis agir en une étape sans écrire de référence",
                     "ancrer une cible perçue puis exécuter l'action aussitôt",
-                ]
+                ],
+                kind="perception",
             )
 
             Logger.debug(
@@ -319,6 +325,7 @@ class ToolsManager(Entity):
                     "required": ["question"],
                 },
                 capabilities=["investigation en langage naturel", "lecture seule"],
+                kind="perception",
             )
         elif not enabled and present:
             self._internal_tool_handlers.pop("investigate", None)
@@ -326,18 +333,24 @@ class ToolsManager(Entity):
             Logger.debug("[ToolsManager] Routeur de scope désactivé : `investigate` retiré.")
 
     def register_internal_tool(self, name: str, handler: Callable, description: str = "",
-                               parameters_schema: dict = None, capabilities: List[str] = None) -> None:
+                               parameters_schema: dict = None, capabilities: List[str] = None,
+                               kind: str = "utility") -> None:
         """
         Enregistre un outil interne avec ses métadonnées et ses capacités.
         Les capacités sont utilisées pour générer la description dynamique du tool_manager.
+
+        `kind` suit le vocabulaire du manifeste (`perception`, `action`,
+        `utility`). Il est stocké pour que le comptage des succès matériels et
+        l'attribution des échecs lisent une déclaration, jamais un nom d'outil.
         """
         self._internal_tool_handlers[name] = handler
         self._internal_tools_metadata[name] = {
             "description": description,
             "parameters": parameters_schema or {},
-            "capabilities": capabilities or []
+            "capabilities": capabilities or [],
+            "kind": kind or "utility",
         }
-        Logger.debug(f"[ToolsManager] Outil interne '{name}' enregistré (caps: {capabilities}).")
+        Logger.debug(f"[ToolsManager] Outil interne '{name}' enregistré (caps: {capabilities}, kind: {kind}).")
 
     def _get_internal_tools_view(self) -> List[Dict]:
         """
@@ -577,13 +590,18 @@ class ToolsManager(Entity):
             for producer in contract.producers
         )
 
-    def register_tool(self, name: str, role: str, description: str, parameters_schema: dict, source: str = "external", kind: str = "action", returns: Optional[List[Dict]] = None, effects: Optional[str] = None, effects_timeout_ms: Optional[int] = None, target_contract: Optional[Dict[str, Any]] = None) -> None:
+    def register_tool(self, name: str, role: str, description: str, parameters_schema: dict, source: str = "external", kind: str = "action", returns: Optional[List[Dict]] = None, effects: Optional[str] = None, effects_timeout_ms: Optional[int] = None, target_contract: Optional[Dict[str, Any]] = None, changing_effects: Optional[List[str]] = None) -> None:
         try:
             timeout_ms = int(effects_timeout_ms) if effects_timeout_ms is not None else None
             if timeout_ms is not None and timeout_ms <= 0:
                 timeout_ms = None
         except Exception:
             timeout_ms = None
+        declared_changes = [
+            str(value).strip()
+            for value in (changing_effects or [])
+            if str(value).strip()
+        ]
         self._tools[name] = {
             "name": name,
             "role": role,
@@ -594,6 +612,7 @@ class ToolsManager(Entity):
             "returns": list(returns or []),
             "effects": (effects or "").strip().lower() or None,
             "effects_timeout_ms": timeout_ms,
+            "changing_effects": declared_changes,
         }
         if target_contract is None:
             self._target_contracts.pop(name, None)
@@ -633,6 +652,16 @@ class ToolsManager(Entity):
         except Exception:
             return None
 
+    def get_tool_changing_effects(self, tool_name: str) -> List[str]:
+        """Evenements de changement declares par l'outil (liste ouverte)."""
+        tool = self._tools.get(tool_name) if isinstance(getattr(self, "_tools", None), dict) else None
+        if not isinstance(tool, dict):
+            return []
+        declared = tool.get("changing_effects") or []
+        if isinstance(declared, str):
+            declared = [declared]
+        return [str(value).strip() for value in declared if str(value).strip()]
+
     def get_tool_returns(self, tool_name: str) -> List[Dict]:
         """Sorties typées déclarées au manifeste pour un outil (contrat `returns`).
 
@@ -643,6 +672,44 @@ class ToolsManager(Entity):
             return []
         declared = tool.get("returns") or []
         return [d for d in declared if isinstance(d, dict) and d.get("field") and d.get("asset")]
+
+    def get_tool_kind(self, tool_name: str) -> str:
+        """Nature déclarée d'un outil : `action`, `perception` ou `utility`.
+
+        Lue dans le manifeste, jamais devinée depuis un nom d'outil. Replis
+        explicites, du plus sûr au plus prudent :
+          - outil externe non déclaré -> `action` (un outil inconnu peut
+            transformer le monde ; on ne le compte pas comme une lecture) ;
+          - outil interne déclaré -> son `kind` (perception pour les
+            lecteurs/analyseurs, action pour ceux qui exécutent) ;
+          - outil interne non déclaré -> `utility` (nos méta-outils ne
+            transforment pas le monde).
+        """
+        name = str(tool_name or "")
+        if not name:
+            return "action"
+        tools = self._tools if isinstance(getattr(self, "_tools", None), dict) else {}
+        tool = tools.get(name)
+        if isinstance(tool, dict):
+            kind = str(tool.get("kind") or "").strip()
+            return kind or "action"
+        metadata = (
+            self._internal_tools_metadata
+            if isinstance(getattr(self, "_internal_tools_metadata", None), dict)
+            else {}
+        )
+        meta = metadata.get(name)
+        if isinstance(meta, dict):
+            kind = str(meta.get("kind") or "").strip()
+            return kind or "utility"
+        handlers = (
+            self._internal_tool_handlers
+            if isinstance(getattr(self, "_internal_tool_handlers", None), dict)
+            else {}
+        )
+        if name in handlers or name in ("tool_manager", "analyze_data", "load_literal_data"):
+            return "utility"
+        return "action"
 
     def register_typed_assets(self, assets: List[Any], session_id: str = "default_session") -> Dict[str, str]:
         """Enregistre des assets typés et renvoie {target_id: uri}.
@@ -688,6 +755,7 @@ class ToolsManager(Entity):
                 effects=tool_def.get("effects"),
                 effects_timeout_ms=tool_def.get("effects_timeout_ms"),
                 target_contract=tool_def.get("target_contract"),
+                changing_effects=tool_def.get("changing_effects"),
             )
 
     def _augment_target_consumers(self, tools: List[Dict]) -> List[Dict]:

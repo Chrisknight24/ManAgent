@@ -5009,12 +5009,66 @@ if (currentMissionId) {
 </body>
 </html>"""
 
-def render_html(data: Dict[str, Any]) -> str:
+def _decorate_report_data(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Ajoute les métadonnées de rendu sans modifier les données observées."""
     data = {**data, "generated_at": datetime.now().isoformat(timespec="seconds")}
     data["constants"] = {
         "RETRIEVAL_THRESHOLD": RETRIEVAL_THRESHOLD,
         "RETRIEVAL_TOP_K": RETRIEVAL_TOP_K
     }
+    return data
+
+
+def _write_json_stream(f, data: Dict[str, Any]) -> None:
+    """Écrit le JSON dans le fichier sans recopier tout le HTML en mémoire.
+
+    Le rapport peut peser plusieurs centaines de Mo quand l'observabilité
+    contient tous les prompts. `render_html` construit alors une chaîne
+    complète (JSON + template) puis la recopie : double mémoire et pic de
+    copie. Ici on garde le JSON (rapide, encodeur C) mais on l'écrit par
+    blocs d'1 Mo, sans jamais construire le HTML complet.
+
+    L'échappement `</script` est fait avec un suffixe retenu : on ne coupe
+    jamais la balise entre deux blocs.
+    """
+    json_blob = json.dumps(data, ensure_ascii=False, default=str)
+    if not json_blob.endswith("}"):
+        raise RuntimeError("JSON tronqué !")
+
+    marker = "</script"
+    block_size = 1 << 20
+    pending = ""
+    for start in range(0, len(json_blob), block_size):
+        pending += json_blob[start:start + block_size]
+        # Ne retenir que le plus long suffixe qui est un PRÉFIXE de la balise.
+        keep = 0
+        for size in range(min(len(pending), len(marker) - 1), 0, -1):
+            if marker.startswith(pending[-size:].lower()):
+                keep = size
+                break
+        if keep:
+            safe, pending = pending[:-keep], pending[-keep:]
+        else:
+            safe, pending = pending, ""
+        f.write(re.sub(r"</script", r"<\\/script", safe, flags=re.IGNORECASE))
+    f.write(re.sub(r"</script", r"<\\/script", pending, flags=re.IGNORECASE))
+
+
+def write_html(data: Dict[str, Any], out_path: str) -> None:
+    """Génère le rapport directement sur disque (mêmes octets, sans copie)."""
+    data = _decorate_report_data(data)
+    head, marker, tail = HTML_TEMPLATE.partition("__DATA_JSON__")
+    if not marker:
+        raise RuntimeError("Marqueur __DATA_JSON__ absent du template HTML.")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(head)
+        _write_json_stream(f, data)
+        f.write(tail)
+
+
+def render_html(data: Dict[str, Any]) -> str:
+    """Version chaîne (tests, petits rapports). `main` utilise `write_html`."""
+    data = _decorate_report_data(data)
     json_blob = json.dumps(data, ensure_ascii=False, default=str)
     if not json_blob.endswith("}"):
         raise RuntimeError("JSON tronqué !")
@@ -5050,10 +5104,7 @@ def main():
         max_sessions=args.max_sessions,
         session_only=args.session_only,
     )
-    html = render_html(data)
-
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write(html)
+    write_html(data, args.out)
 
     print(f"Rapport généré : {args.out}")
     print(f"  {len(data['episodes'])} mission(s), {len(data['lessons'])} leçon(s), "

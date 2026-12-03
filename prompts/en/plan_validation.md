@@ -129,6 +129,10 @@ History of human decisions for this mission:
 
 `warnings` reports a NON-BLOCKING doubt: weak anchoring, literal target, uncertain verification, unconsumed perception. A warning NEVER makes the plan non-conformant. Set `is_conformant=false` only for a real broken rule or a dangerous plan: missing anchoring is reported, not blocked. The final convergence will evaluate these warnings.
 
+## UNPROVEN PREMISES (`unproven_premises`)
+
+A premise is what the plan **assumes** without proving it (e.g. "this point on the surface is a free area", "this menu is already open"). If you cannot establish it from the plan, do NOT put it in `warnings`: declare it in `unproven_premises` with the step concerned. An unproven premise BLOCKS the plan: the planner must add a proof step (inspection, verified target) or change approach. This is the only case where a doubt must be blocking.
+
 ## ANSWER
 
 Return JSON:
@@ -140,3 +144,4 @@ Return JSON:
 - `is_partial` (bool): true if the plan is safe but only reaches part of the goal
 - `partial_gaps` (list of strings): verifiable missing parts; empty when `is_partial=false`
 - `warnings` (list of strings): non-blocking doubts; never a reason to reject
+- `unproven_premises` (list of `{step_id, premise}` objects): premises the plan engages without proving them. They BLOCK: the planner must prove them first or change approach. Empty when everything engaged is proven.

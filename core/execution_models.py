@@ -161,6 +161,15 @@ class PlanAttempt(BaseModel):
         description=_("Entité tenue pour responsable de cet échec (ex: 'Planner', 'Orchestrator', 'Executor'), fixée par le code au moment de l'échec.")
     )
 
+    # Code d'erreur fermé porté par l'échec (ex: `TARGET_NOT_FOUND`). Il vient
+    # de l'outil ou du gate de cible, jamais d'une prose reconstruite : c'est
+    # ce qui permet d'adresser la leçon à la bonne entité sans lire un nom
+    # d'outil.
+    error_code: Optional[str] = Field(
+        None,
+        description=_("Code d'erreur fermé de l'échec, tel que publié par l'outil ou le gate de cible.")
+    )
+
     # Feedback du Planner (pour les erreurs de validation)
     planner_feedback: Optional[str] = Field(
         None,

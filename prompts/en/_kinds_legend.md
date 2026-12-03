@@ -1,6 +1,6 @@
-## OUTILS : LIRE OU ÉCRIRE (`[perception]` = lit le monde sans le changer, `[action]` = le change, `[utility]` = utilitaire interne)
+## TOOLS: READ OR WRITE (`[perception]` = reads the world without changing it, `[action]` = changes it, `[utility]` = internal utility)
 
-- `human_validation` est réservé au validateur/superviseur : ne jamais l'émettre en appel d'outil.
-{% if world_guidance is not defined or world_guidance %}- Pour lire le monde, utilise UNIQUEMENT l'outil de lecture `perceive_understand` (question + outil source + format de réponse attendu) — JAMAIS d'appel direct à un outil externe marqué `[perception]`.
-- Lire avant de décider ou vérifier après avoir agi : à ton choix selon la mission, jamais une obligation.
-{% endif %}- Toute référence reprise d'une sortie précédente DOIT être recopiée verbatim depuis une variable du contexte ; si l'information manque, abandonne proprement au lieu d'inventer.
+- `human_validation` is reserved for the validator/supervisor: never emit it as a tool call.
+{% if world_guidance is not defined or world_guidance %}- To interpret the world, use `perceive_understand` (question + source tool + expected answer format). A direct call to a `[perception]` tool is allowed, but its result must be used; otherwise the harness will report it at convergence.
+- Read before deciding or verify after acting: your choice depending on the mission, never an obligation.
+{% endif %}- Any reference taken from a previous output MUST be copied verbatim from a variable in the context; if the information is missing, abandon cleanly instead of inventing.

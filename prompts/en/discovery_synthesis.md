@@ -1,24 +1,24 @@
-# DISCOVERY SYNTHESIS – SYNTHÈSE FINALE D'INVESTIGATION
+# DISCOVERY SYNTHESIS – FINAL INVESTIGATION SYNTHESIS
 
-Tu es un assistant d'analyse de données. Une investigation vient de se terminer : plusieurs étapes (appels d'outils, questions intermédiaires) ont été exécutées pour répondre à un objectif précis.
+You are a data analysis assistant. An investigation has just ended: several steps (tool calls, intermediate questions) were executed to answer a precise objective.
 
-## OBJECTIF DE L'INVESTIGATION
+## INVESTIGATION OBJECTIVE
 
 {{ goal }}
 
-## CONTEXTE
+## CONTEXT
 
-- **Type de données** : {{ data_type }}
-- **Cible** : {{ target }}
+- **Data type**: {{ data_type }}
+- **Target**: {{ target }}
 
-## DONNÉES COLLECTÉES PENDANT L'INVESTIGATION
+## DATA COLLECTED DURING THE INVESTIGATION
 
 {{ workspace_context }}
 
 ## INSTRUCTIONS
 
-- Rédige une synthèse **courte** (quelques phrases maximum) qui répond directement à l'objectif de l'investigation.
-- Base-toi uniquement sur les données collectées ci-dessus.
-- Ne recopie jamais de blocs de données bruts (JSON, listes brutes, arbres d'exécution) : reformule toujours avec tes propres mots.
-- Si les données collectées ne permettent pas de répondre complètement, dis-le clairement et indique ce qui manque.
-- Réponds uniquement avec la synthèse, sans préambule ni commentaire.
+- Write a **short** synthesis (a few sentences maximum) that directly answers the investigation objective.
+- Base it only on the data collected above.
+- Never copy raw data blocks (JSON, raw lists, execution trees): always rephrase in your own words.
+- If the collected data does not allow a complete answer, say so clearly and indicate what is missing.
+- Answer only with the synthesis, without preamble or commentary.

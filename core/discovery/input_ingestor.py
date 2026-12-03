@@ -1,10 +1,25 @@
 from typing import Dict, Any, List, Optional
 import os
 import mimetypes
+import hashlib
 from pydantic import BaseModel, Field
 
-from core.discovery.data_asset import DataAsset, AssetMetadata
+from core.discovery.data_asset import (
+    DataAsset,
+    AssetMetadata,
+    BinaryDataAsset,
+    sniff_image_mime,
+)
 from core.discovery.asset_registry import AssetRegistry
+
+
+MEDIA_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".pdf", ".mp4", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".m4a", ".ogg",
+})
+IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+})
 
 
 class UserPayloadDataAsset(DataAsset):
@@ -89,9 +104,129 @@ class InputIngestor:
                 att_name = att.get("name") or att.get("filename") or "unnamed_file.txt"
                 att_content = att.get("content") or att.get("raw_content") or ""
                 att_path = att.get("path") or att.get("filepath")
-                
-                # Déterminer les capacités en fonction de l'extension
+                declared_mime = (att.get("mime_type") or "").strip().lower()
                 ext = os.path.splitext(att_name)[1].lower()
+
+                is_media = (
+                    declared_mime.startswith(("image/", "video/", "audio/"))
+                    or declared_mime == "application/pdf"
+                    or ext in MEDIA_EXTENSIONS
+                )
+
+                if is_media:
+                    # Les octets réels sont lus IMMÉDIATEMENT, avant que le
+                    # fichier source ne disparaisse. Le `content` texte de
+                    # l'hôte peut être une décodification UTF-8 destructrice
+                    # d'un binaire : il ne sert qu'en dernier recours.
+                    blob = None
+                    media_source = None
+                    read_error = None
+                    if att_path and os.path.exists(att_path):
+                        try:
+                            with open(att_path, "rb") as handle:
+                                blob = handle.read()
+                            media_source = "filepath"
+                        except Exception as ex:
+                            read_error = str(ex)
+                    if blob is None and isinstance(att_content, (bytes, bytearray)) and att_content:
+                        blob = bytes(att_content)
+                        media_source = "content_bytes"
+                    if blob is None and isinstance(att_content, str) and att_content.strip():
+                        from providers.media_utils import (
+                            decode_data_uri,
+                            decode_base64_if_any,
+                        )
+                        decoded = decode_data_uri(att_content)
+                        if decoded is None:
+                            decoded = decode_base64_if_any(att_content)
+                        if decoded is not None:
+                            blob = decoded
+                            media_source = "content_base64"
+
+                    actual_mime = sniff_image_mime(blob) if blob else None
+                    is_declared_image = (
+                        declared_mime.startswith("image/") or ext in IMAGE_EXTENSIONS
+                    )
+                    if is_declared_image:
+                        mime_type = (
+                            actual_mime
+                            or declared_mime
+                            or mimetypes.guess_type(att_name)[0]
+                            or "application/octet-stream"
+                        )
+                    else:
+                        mime_type = (
+                            declared_mime
+                            or mimetypes.guess_type(att_name)[0]
+                            or "application/octet-stream"
+                        )
+
+                    if blob:
+                        meta = AssetMetadata(
+                            uri="",
+                            data_type="files",
+                            name=att_name,
+                            size_bytes=len(blob),
+                            char_count=0,
+                            line_count=0,
+                            token_estimate=0,
+                            mime_type=mime_type,
+                            encoding="base64",
+                            sha256_hash=hashlib.sha256(blob).hexdigest(),
+                            capabilities=[],
+                            custom_attributes={
+                                "source": "user_attachment",
+                                "turn_index": turn_index,
+                                "media_source": media_source or "unknown",
+                                "declared_mime": declared_mime,
+                            },
+                        )
+                        asset = BinaryDataAsset(
+                            target_id=att_name,
+                            metadata={"source": "user_attachment", "turn_index": turn_index},
+                            asset_meta=meta,
+                            filename=att_name,
+                            raw_bytes=blob,
+                        )
+                    else:
+                        # Média déclaré mais illisible : on conserve une trace
+                        # honnête. Aucun octet inventé, aucun faux data URI.
+                        meta = AssetMetadata(
+                            uri="",
+                            data_type="files",
+                            name=att_name,
+                            size_bytes=0,
+                            char_count=0,
+                            line_count=0,
+                            token_estimate=0,
+                            mime_type=mime_type,
+                            encoding="base64",
+                            sha256_hash="",
+                            capabilities=[],
+                            custom_attributes={
+                                "source": "user_attachment",
+                                "turn_index": turn_index,
+                                "media_unreadable": True,
+                                "media_error": (
+                                    read_error
+                                    or "fichier source inaccessible et contenu non binaire exploitable"
+                                ),
+                                "declared_mime": declared_mime,
+                            },
+                        )
+                        asset = BinaryDataAsset(
+                            target_id=att_name,
+                            metadata={"source": "user_attachment", "turn_index": turn_index},
+                            asset_meta=meta,
+                            filename=att_name,
+                            raw_bytes=b"",
+                        )
+
+                    uri = registry.register_asset(asset, scheme="files")
+                    created_uris.append(uri)
+                    continue
+
+                # Pièce jointe texte : comportement historique.
                 caps = ["read_slice", "get_head", "get_tail", "search"]
                 if ext in (".csv", ".json", ".parquet"):
                     caps.extend(["schema", "sample_records"])

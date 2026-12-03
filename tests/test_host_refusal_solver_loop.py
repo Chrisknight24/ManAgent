@@ -149,3 +149,100 @@ def test_target_not_found_is_not_a_contract_refusal(monkeypatch):
     assert res.status == ExecutionStatus.FAILED
     # Recréer la cible peut réparer : pas de coupe-circuit de contrat.
     assert not any(name == "host_target_refusal_circuit_open" for name, _ in events)
+
+
+# ---------------------------------------------------------------------------
+# Panne fournisseur PENDANT le jugement de conformité (17/11, mission 2)
+# ---------------------------------------------------------------------------
+
+
+def test_panne_fournisseur_pendant_le_jugement_ne_tue_pas_la_mission(monkeypatch):
+    """Un 503 au PlanValidationDecision est une panne d'infra, pas un échec de plan.
+
+    Avant : l'exception sortait de la boucle et la mission mourait après la
+    planification (mission 2 : 08:57:24 et 08:58:05).
+    """
+    from providers.base_provider import ProviderServiceUnavailableError
+
+    s = _solver(["element introuvable"])
+    calls = {"validate": 0}
+
+    async def flaky_validate(*a, **k):
+        calls["validate"] += 1
+        if calls["validate"] <= 3:
+            raise ProviderServiceUnavailableError("503 high demand")
+        return True
+
+    s.validate_plan = flaky_validate
+    res, events = _run_with_events(s, monkeypatch)
+
+    # Aucune exception : la mission se termine proprement.
+    assert res.status in (ExecutionStatus.FAILED, ExecutionStatus.SUCCESS)
+    assert any(name == "attempt_failed" and kw.get("failure_class") == FailureClass.INFRA_FAILURE.value
+               for name, kw in events)
+    # Trois pannes consécutives -> disjoncteur infra, arrêt honnête.
+    assert any(name == "provider_circuit_open" for name, _ in events)
+
+
+# ---------------------------------------------------------------------------
+# Réponse honnête après échecs : arrêt, jamais une spirale de plans
+# ---------------------------------------------------------------------------
+
+
+def test_reponse_honnete_apres_echecs_ne_relance_pas_un_plan(monkeypatch):
+    """Mission 1 : 3 plans brûlés de 08:17 à 08:27 pour finir sans réponse."""
+    s = _solver(["cible introuvable 1", "cible introuvable 2", "cible introuvable 3"])
+    attempts = {"n": 0}
+    reasons = [
+        "cible introuvable au premier clic",
+        "fenêtre fermée entre deux étapes, aucune preuve d'action",
+    ]
+
+    async def fail_twice_then_answer(*a, **k):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            return SimpleNamespace(
+                status=ExecutionStatus.FAILED,
+                final_context="",
+                error_reason=reasons[attempts["n"] - 1],
+                failure_class=FailureClass.EXECUTION_FAILURE,
+                target_entity=None,
+                failure_bundle=None,
+                breakout_report=None,
+                material_success_count=0,
+                tool_call_count=1,
+                skipped_crucial_ids=[],
+                error_code=None,
+                response=None,
+                execution_tree=None,
+            )
+        return SimpleNamespace(
+            status=ExecutionStatus.SUCCESS,
+            final_context="",
+            error_reason=None,
+            failure_class=None,
+            target_entity=None,
+            failure_bundle=None,
+            breakout_report=None,
+            material_success_count=0,
+            tool_call_count=0,
+            skipped_crucial_ids=[],
+            error_code=None,
+            response="Je n'ai pas pu trier le bureau.",
+            execution_tree=None,
+        )
+
+    s.executor = SimpleNamespace(execute_plan=fail_twice_then_answer)
+
+    async def fake_convergence(*a, **k):
+        return False, "but non prouvé"
+
+    s._verify_mission_convergence = fake_convergence
+    res, events = _run_with_events(s, monkeypatch)
+
+    assert res.status == ExecutionStatus.FAILED
+    assert any(name == "mission_honest_refusal" for name, _ in events)
+    # Le texte du modèle n'est pas perdu au profit d'un « échec définitif ».
+    assert "Je n'ai pas pu trier le bureau." in (res.response or "")
+    # Un seul plan de plus après les deux échecs : pas de spirale.
+    assert attempts["n"] == 3

@@ -515,11 +515,11 @@ def find_target_plan_problems(plan: Any, tools_mgr: Any = None) -> List[str]:
                         "aucun consommateur (consumes) pour le flux composite"
                     )
         else:
-            if "candidates" in modes:
-                hits.append(
-                    f"{step_id}: producteur 'candidates' appele directement "
-                    "(selection via perceive_understand/perceive_action)"
-                )
+            # Un appel direct a un producteur de candidates n'est plus un refus :
+            # la perception directe est autorisee. Si sa sortie n'est pas
+            # consommee, elle devient un avertissement pour la convergence
+            # (voir find_unconsumed_perception_outputs). La validation des
+            # cibles (alias, def-use, collisions) reste, elle, bloquante.
             producer_ok = "single" in modes
 
         raw_alias = getattr(step, "output_target_name", None)
@@ -618,7 +618,11 @@ def find_target_plan_problems(plan: Any, tools_mgr: Any = None) -> List[str]:
                 continue
             hits.append(
                 f"{step_id}: {path} doit utiliser un nom local de cible "
-                f"($@_...), pas {_short_value(stripped)}"
+                f"($@_...), pas {_short_value(stripped)}. "
+                "Produisez d'abord cette cible dans une étape antérieure "
+                "(outil producteur, ou méta-outil de sélection avec "
+                "source_tool/target_producer + output_target_name), puis "
+                "passez $@_<nom> ici."
             )
 
         if alias:
@@ -798,22 +802,80 @@ def find_declared_unused_outputs(plan: Any) -> List[str]:
         return []
 
 
-def find_unconsumed_perception_outputs(plan: Any, perception_tools: Any = None) -> List[str]:
-    """Perception produite, jamais consommée (signal pour convergence, plus un refus).
+def _is_wait_step(step: Any, args: Optional[Dict[str, Any]] = None) -> bool:
+    """True si l'étape est une attente/contrôle, pas une lecture à interpréter."""
+    if args is None:
+        try:
+            args = _tolerant_parse_args(getattr(step, "tool_args_json", "{}") or "{}")
+        except Exception:
+            args = {}
+    if isinstance(args, dict):
+        if str(args.get("mode") or "").strip().lower() == "wait":
+            return True
+        if args.get("wait_mode"):
+            return True
+    try:
+        _args_txt = str(getattr(step, "tool_args_json", "") or "")
+    except Exception:
+        _args_txt = ""
+    return bool(re.search(r'"mode"\s*:\s*"wait"|wait_mode|"wait"', _args_txt))
 
-    Un step de perception (kind `[perception]` hôte ou méta-outils
-    `perceive_*` cerveau) dont AUCUNE sortie (auto `$@_bool/data_<id>` ou
-    nommée) n'est référencée par un step postérieur (args, réponse,
-    contexte, condition, result_context) est signalée : la gate laisse
-    passer, la convergence finale tranche avec prudence.
-    Exemptions objectives : step `wait`/settling lui-même (vision wait,
-    rien à consommer) ou step `wait`/refresh postérieur.
-    Fonction pure. Retourne ["step_id: motif", ...].
+
+def _perception_step_needles(step: Any) -> Set[str]:
+    sid = str(getattr(step, "id", "?"))
+    needles = {f"$@_bool_{sid}", f"$@_data_{sid}"}
+    raw = getattr(step, "output_variable_name", None)
+    if raw and str(raw).strip():
+        r = str(raw).strip()
+        clean = re.sub(r"^(bool_|data_)+", "", r)
+        needles.update({f"$@_bool_{clean}", f"$@_data_{clean}", f"$@_{r}"})
+    # Une cible produite est une sortie à part entière : la consommer via
+    # `$@_<output_target_name>` est un usage légitime.
+    target_name = getattr(step, "output_target_name", None)
+    if target_name and str(target_name).strip():
+        needles.add(f"$@_{str(target_name).strip()}")
+    return needles
+
+
+def _perception_step_is_consumed(step: Any, steps: List[Any], idx: int) -> bool:
+    """True si une étape postérieure référence la sortie de cette perception."""
+    needles = _perception_step_needles(step)
+    later_text = " ".join(
+        " ".join([
+            str(getattr(later, "tool_args_json", "") or ""),
+            str(getattr(later, "response_text", "") or ""),
+            str(getattr(later, "step_context", "") or ""),
+            str(getattr(later, "execute_if", "") or ""),
+            str(getattr(later, "description", "") or ""),
+            str(getattr(later, "result_context", "") or ""),
+        ])
+        for later in steps[idx + 1:]
+    )
+    if any(n in later_text for n in needles):
+        return True
+    if re.search(r'"wait"|wait_mode|WAIT', later_text):
+        return True
+    return False
+
+
+def find_unconsumed_perception_steps(
+    plan: Any,
+    perception_tools: Any = None,
+    tools_mgr: Any = None,
+) -> List[Tuple[str, str, str]]:
+    """Perceptions dont la sortie n'est lue par aucune étape postérieure.
+
+    Retourne `[(step_id, tool_name, output_variable_name), ...]`. Fonction pure.
+    Exemptions : wait/settling (rien à consommer) et flux de ciblage réel
+    (`_tool_feeds_target_flow`) : si la réparation proactive a sciemment
+    laissé l'étape intacte parce qu'un consommateur aval utilise ses
+    candidates, l'avertissement ne doit pas la traiter comme morte. Sans
+    `tools_mgr`, on conserve l'ancien comportement (aucune exemption de flux).
     """
     try:
         perc = set(perception_tools or []) | {"perceive_understand", "perceive_action"}
         steps = list(getattr(plan, "steps", []) or [])
-        hits: List[str] = []
+        hits: List[Tuple[str, str, str]] = []
         for idx, step in enumerate(steps):
             stype = getattr(getattr(step, "type", None), "value", getattr(step, "type", None))
             if stype != "tool_call":
@@ -821,49 +883,41 @@ def find_unconsumed_perception_outputs(plan: Any, perception_tools: Any = None) 
             tname = (getattr(step, "tool_name", None) or "").strip()
             if tname not in perc:
                 continue
-            # P3 bug1 : un wait/settling ne produit rien à consommer.
-            try:
-                _args_txt = str(getattr(step, "tool_args_json", "") or "")
-            except Exception:
-                _args_txt = ""
-            if re.search(r'"mode"\s*:\s*"wait"|wait_mode|"wait"', _args_txt):
+            if _is_wait_step(step):
+                continue
+            if _perception_step_is_consumed(step, steps, idx):
+                continue
+            if tools_mgr is not None and _tool_feeds_target_flow(step, steps, idx, tools_mgr):
                 continue
             sid = str(getattr(step, "id", "?"))
-            needles = {f"$@_bool_{sid}", f"$@_data_{sid}"}
-            raw = getattr(step, "output_variable_name", None)
-            if raw and str(raw).strip():
-                r = str(raw).strip()
-                clean = re.sub(r"^(bool_|data_)+", "", r)
-                needles.update({f"$@_bool_{clean}", f"$@_data_{clean}", f"$@_{r}"})
-            # Une cible produite est une sortie à part entière : la consommer
-            # via `$@_<output_target_name>` est un usage légitime (mission
-            # YouTube : step_4/step_7 étaient signalés à tort).
-            target_name = getattr(step, "output_target_name", None)
-            if target_name and str(target_name).strip():
-                needles.add(f"$@_{str(target_name).strip()}")
-            later_text = " ".join(
-                " ".join([
-                    str(getattr(later, "tool_args_json", "") or ""),
-                    str(getattr(later, "response_text", "") or ""),
-                    str(getattr(later, "step_context", "") or ""),
-                    str(getattr(later, "execute_if", "") or ""),
-                    str(getattr(later, "description", "") or ""),
-                    str(getattr(later, "result_context", "") or ""),
-                ])
-                for later in steps[idx + 1:]
-            )
-            if any(n in later_text for n in needles):
-                continue
-            if re.search(r'"wait"|wait_mode|WAIT', later_text):
-                continue
-            hits.append(
-                f"{sid} : sortie non lue après (ex {sorted(needles)[0]}) — branchez dessus ou supprimez. "
-                f"Exemple : ajoutez un step avec execute_if: \"$@_data_{sid} == 'yes'\", "
-                f"ou passez $@_data_{sid} en argument d'un step suivant."
-            )
+            var = str(getattr(step, "output_variable_name", "") or "").strip()
+            hits.append((sid, tname, var))
         return hits
     except Exception:
         return []
+
+
+def find_unconsumed_perception_outputs(
+    plan: Any,
+    perception_tools: Any = None,
+    tools_mgr: Any = None,
+) -> List[str]:
+    """Version texte (planner/plan) de `find_unconsumed_perception_steps`.
+
+    Un step de perception dont AUCUNE sortie n'est référencée par un step
+    postérieur est signalé : la gate laisse passer, la convergence finale
+    tranche avec prudence. Fonction pure.
+    """
+    hits: List[str] = []
+    for sid, _tname, _var in find_unconsumed_perception_steps(
+        plan, perception_tools, tools_mgr=tools_mgr
+    ):
+        hits.append(
+            f"{sid} : sortie non lue après (ex $@_data_{sid}) — branchez dessus ou supprimez. "
+            f"Exemple : ajoutez un step avec execute_if: \"$@_bool_{sid} == True\" (oui/non), "
+            f"ou passez $@_data_{sid} en argument d'un step suivant."
+        )
+    return hits
 
 
 def find_unconsumed_any_outputs(plan: Any, perception_tools: Any = None) -> List[str]:
@@ -951,49 +1005,97 @@ def _tool_parameters(tools_mgr: Any, tool_name: str) -> Dict[str, Any]:
     return {}
 
 
-_CONTROL_CHARS = ("\n", "\r", "\t")
+def _missing_required_names(params: Any, args: Any) -> List[str]:
+    """Noms requis absents (ou vides) pour un schéma et des args donnés.
+
+    Un `default` déclaré par le schéma rend l'absence légitime : l'exécution
+    l'appliquera. Aucune conclusion si le schéma ne déclare pas `required`.
+    """
+    required = params.get("required") if isinstance(params, dict) else None
+    if not isinstance(required, list) or not required:
+        return []
+    if not isinstance(args, dict):
+        args = {}
+    properties = params.get("properties") if isinstance(params, dict) else None
+    properties = properties if isinstance(properties, dict) else {}
+    missing: List[str] = []
+    for name in required:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        value = args.get(name)
+        if value is not None and str(value).strip() != "":
+            continue
+        prop = properties.get(name)
+        if isinstance(prop, dict) and "default" in prop:
+            continue
+        missing.append(name)
+    return missing
 
 
-def find_embedded_control_chars(plan: Any, tools_mgr: Any = None) -> List[str]:
-    """Refuse un saut de ligne/onglet encodé dans un argument `text`.
+def _nested_source_args(step: Any, args: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Sous-appel réel d'un méta-outil de perception/cible (source_tool)."""
+    if _step_tool_name(step) not in _META_TARGET_TOOLS or not isinstance(args, dict):
+        return []
+    source_tool = args.get("source_tool")
+    if not isinstance(source_tool, str) or not source_tool.strip():
+        return []
+    source_tool = source_tool.strip()
+    raw = args.get("source_args")
+    if isinstance(raw, dict):
+        source_args = raw
+    elif isinstance(raw, str):
+        source_args = _parse_step_args(raw)
+    else:
+        source_args = {}
+    return [(source_tool, source_args)]
 
-    Un clavier reçoit UNE frappe par appel : `text="Bonjour\\n"` tape le
-    caractère de contrôle au lieu de valider. L'outil réussit (`typed: true`),
-    puis l'étape suivante échoue sans que la cause soit visible (mission
-    YouTube, tentative 3 : `characters_sent: 9`).
 
-    Détection structurelle, jamais par nom d'outil : on ne bloque que si le
-    schéma expose aussi `key` ou `hotkey` (signature d'un clavier). Sinon,
-    aucune conclusion : l'outil peut légitimement accepter du multi-ligne.
-    Fonction pure.
+def find_missing_required_args(plan: Any, tools_mgr: Any = None) -> List[str]:
+    """Refuse un appel qui omet un argument déclaré `required` par le schéma.
+
+    Un refus de l'hôte APRÈS dispatch coûte une tentative entière (mission 2 :
+    `vision` sans `mode`, 08:42:59 — le plan suivant a dû être régénéré). Le
+    schéma de l'outil le dit AVANT : autant le dire avant, sans appeler le
+    juge ni l'hôte.
+
+    Les méta-outils `perceive_understand` / `perceive_action` délèguent à
+    `source_tool` : leurs `source_args` sont validés contre le schéma de CET
+    outil, pas contre celui du méta-outil. Le plan `perceive_understand`
+    `source_tool="vision"` + `source_args={}` échouait ainsi à l'exécution
+    (« Paramètre requis 'mode' manquant »).
+
+    Structurel : aucune liste d'outils, aucun nom d'argument. Si le schéma ne
+    déclare pas `required` (cas d'un hôte qui omet ce champ), aucune
+    conclusion : le harnais ne devine pas. Fonction pure.
     """
     hits: List[str] = []
     for step in getattr(plan, "steps", []) or []:
         stype = getattr(getattr(step, "type", None), "value", getattr(step, "type", None))
         if stype != "tool_call":
             continue
+        tool_name = str(getattr(step, "tool_name", "") or "")
+        if not tool_name:
+            continue
         args = _parse_step_args(getattr(step, "tool_args_json", "{}"))
         if not isinstance(args, dict):
             continue
-        mode = str(args.get("mode") or "").strip().lower()
-        text = args.get("text")
-        if mode != "text" or not isinstance(text, str):
-            continue
-        found = [name for name, char in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t")) if char in text]
-        if not found:
-            continue
-        params = _tool_parameters(tools_mgr, str(getattr(step, "tool_name", "") or ""))
-        properties = params.get("properties") if isinstance(params, dict) else None
-        if not isinstance(properties, dict):
-            continue
-        if "key" not in properties and "hotkey" not in properties:
-            continue
         sid = str(getattr(step, "id", "?"))
-        hits.append(
-            f"{sid}: l'argument 'text' contient {', '.join(found)} alors que "
-            "l'outil expose key/hotkey — une frappe par appel : utilisez un "
-            "step `mode=key` (ex. key=enter), jamais un saut de ligne dans text"
-        )
+        params = _tool_parameters(tools_mgr, tool_name)
+        missing = _missing_required_names(params, args)
+        if missing:
+            hits.append(
+                f"{sid}: argument(s) requis absent(s) "
+                f"pour '{tool_name}' : {', '.join(missing)}"
+            )
+        for source_tool, source_args in _nested_source_args(step, args):
+            source_missing = _missing_required_names(
+                _tool_parameters(tools_mgr, source_tool), source_args
+            )
+            if source_missing:
+                hits.append(
+                    f"{sid}: source_args de '{tool_name}' -> '{source_tool}' : "
+                    f"argument(s) requis absent(s) : {', '.join(source_missing)}"
+                )
     return hits
 
 
@@ -1285,16 +1387,15 @@ def find_mechanical_perception_criteria(plan: Any, perception_tool_names=None) -
 def find_direct_perception_calls(plan: Any, perception_tool_names=None, tool_returns=None) -> List[str]:
     """Étapes tool_call directes vers un outil de perception externe.
 
-    La lecture du monde passe UNIQUEMENT par `perceive_understand`
-    (le LLM ne tient pas le pattern tout seul). Gate déterministe.
+    Ce n'est plus une gate : un appel direct est autorisé. Cette fonction
+    sert à les signaler au juge du plan et à cibler la réparation proactive
+    des perceptions non consommées (`repair_direct_perception_calls`).
     Sans référentiel (None) : pas de vérification (rétro-compat).
 
-    Doctrine « outil hôte = source de données brutes » : plus aucune
-    exception média. Un outil de perception appelé en direct contourne
-    l'interprétation en contexte de mission ; `perceive_understand` sait
-    déjà normaliser les charges déclarées en assets, donc la réécriture
-    ne détruit pas les pixels. `tool_returns` reste accepté pour la
-    compatibilité des appelants, mais ne change plus la décision.
+    Doctrine « outil hôte = source de données brutes » : `perceive_understand`
+    reste la voie d'interprétation recommandée, mais un appel direct dont la
+    sortie est exploitée n'est pas une faute. `tool_returns` reste accepté
+    pour la compatibilité des appelants.
     """
     if not perception_tool_names:
         return []
@@ -1310,13 +1411,130 @@ def find_direct_perception_calls(plan: Any, perception_tool_names=None, tool_ret
     return bad
 
 
-def repair_direct_perception_calls(plan: Any, perception_tool_names=None, tool_returns=None) -> list:
-    """Réécrit EN PLACE les appels perception directs en `perceive_understand`.
+def _observation_question(step: Any, mission_goal: str = "") -> str:
+    """Question par défaut d'un `perceive_understand` issu d'une réparation.
 
-    Au lieu de refuser en boucle un planner qui ne sait pas se corriger :
-    question = description de l'étape, source = outil + args d'origine.
-    Aucune exception média (doctrine « source brute ») : les charges
-    déclarées sont normalisées en assets par `perceive_understand`.
+    Priorité : question déjà portée par l'appel (peu probable pour un outil
+    hôte, mais on ne l'écrase pas) > discours générique d'observation. Le
+    discours générique demande aussi des conseils d'action : c'est la seule
+    consigne « orientée action » du dispositif, et elle vit ici, dans la
+    question du perceive réparé — jamais dans le warning de convergence.
+    """
+    try:
+        args = _tolerant_parse_args(getattr(step, "tool_args_json", "{}") or "{}")
+    except Exception:
+        args = {}
+    if isinstance(args, dict):
+        existing = str(args.get("question") or "").strip()
+        if existing:
+            return existing
+    subject = str(mission_goal or "").strip()
+    if not subject:
+        subject = str(getattr(step, "description", "") or "").strip()
+    if not subject:
+        subject = _("la mission en cours")
+    return _(
+        "Décris ce que tu observes, en lien avec l'objectif : {subject}. "
+        "Indique aussi quelles actions permettraient d'atteindre cet objectif."
+    ).format(subject=subject)
+
+
+def _tool_feeds_target_flow(step: Any, steps: List[Any], idx: int, tools_mgr: Any) -> bool:
+    """True si réparer cette étape casserait un flux de ciblage en aval.
+
+    Un outil qui produit des cibles et qu'une étape postérieure consomme
+    RÉELLEMENT ne doit pas être transformé en lecture texte : le consommateur
+    attend une cible structurée ou les candidates de cette perception.
+
+    « Réellement » est important : la version précédente bloquait dès qu'une
+    étape postérieure avait des consommateurs de cible, même quand elle ne
+    touchait pas la sortie de cette perception (cas vécu plan-00095 : vision
+    puis `target {"cell": "c5"}` ; la vision était morte mais le garde-fou
+    sautait la réparation). On ne bloque donc plus que sur deux signaux
+    précis :
+
+    - un méta-outil postérieur qui déclare cette perception comme source
+      (`source_tool` / `target_producer`) ;
+    - une étape postérieure qui passe une valeur BRUTE dans un paramètre
+      consommant un scope que cette perception produit (`preset` tN pour une
+      perception de candidates, par exemple). Une référence `$@_...` est déjà
+      couverte par `_perception_step_is_consumed`.
+    """
+    if tools_mgr is None:
+        return False
+    tool_name = _step_tool_name(step)
+    contract = _target_contract(tools_mgr, tool_name)
+    if contract is None or not list(getattr(contract, "producers", ()) or ()):
+        return False
+    producer_scopes = {
+        str(getattr(producer, "scope", "") or "").strip()
+        for producer in getattr(contract, "producers", ()) or ()
+    }
+    producer_scopes.discard("")
+
+    for later in steps[idx + 1:]:
+        later_name = _step_tool_name(later)
+        try:
+            later_args = _tolerant_parse_args(
+                getattr(later, "tool_args_json", "{}") or "{}"
+            )
+            if not isinstance(later_args, dict):
+                later_args = {}
+        except Exception:
+            later_args = {}
+
+        if later_name in _META_TARGET_TOOLS:
+            source = str(later_args.get("source_tool") or "").strip()
+            producer = str(later_args.get("target_producer") or "").strip()
+            if source == tool_name or producer == tool_name:
+                return True
+            continue
+
+        if not producer_scopes:
+            continue
+
+        consumer_specs = _step_consumer_specs(later, later_args, tools_mgr)
+        for path, consumer in consumer_specs.items():
+            scope = str(getattr(consumer, "scope", "") or "").strip()
+            if scope not in producer_scopes:
+                continue
+            value = _read_arg_path(later_args, path)
+            if value is _MISSING or value is None:
+                continue
+            if isinstance(value, str):
+                stripped = value.strip()
+                if stripped and not _TARGET_REF_RE.fullmatch(stripped):
+                    return True
+            else:
+                # Ancre brute non textuelle (cellule, index, etc.) : elle
+                # consomme implicitement la production de cette perception.
+                return True
+    return False
+
+
+def repair_direct_perception_calls(
+    plan: Any,
+    perception_tool_names=None,
+    tool_returns=None,
+    mission_goal: str = "",
+    tools_mgr: Any = None,
+) -> List[str]:
+    """Réécrit EN PLACE les appels perception directs NON CONSOMMÉS.
+
+    Politique : un appel direct n'est plus un refus. On ne répare que ce qui
+    est sûr à réparer — une perception brute dont AUCUNE sortie n'est lue par
+    une étape postérieure. Si la sortie est utilisée, on n'y touche pas : le
+    consommateur attend la donnée brute (image, grille, cible) et la remplacer
+    par du texte le casserait.
+
+    Exclusions :
+    - `wait`/contrôle : rien à interpréter, rien à consommer ;
+    - `output_target_name` : étape de ciblage, sa sémantique n'est pas une
+      lecture texte ;
+    - flux de ciblage en aval (contrat `produces` + consommateur postérieur).
+
+    La question du perceive réparé est la question existante si elle existe,
+    sinon le discours générique d'observation (voir `_observation_question`).
     Retourne les ids réparés. Pur hormis la mutation du plan (pratique du
     code : les plans sont déjà mutés ailleurs).
     """
@@ -1325,13 +1543,22 @@ def repair_direct_perception_calls(plan: Any, perception_tool_names=None, tool_r
     if not perception_tool_names:
         return []
     targets = set(perception_tool_names)
+    steps = list(getattr(plan, "steps", []) or [])
     repaired: List[str] = []
-    for step in getattr(plan, "steps", []) or []:
+    for idx, step in enumerate(steps):
         stype = getattr(getattr(step, "type", None), "value", getattr(step, "type", None))
         if stype != "tool_call":
             continue
         tname = (getattr(step, "tool_name", None) or "").strip()
         if tname not in targets:
+            continue
+        if _is_wait_step(step):
+            continue
+        if str(getattr(step, "output_target_name", None) or "").strip():
+            continue
+        if _perception_step_is_consumed(step, steps, idx):
+            continue
+        if _tool_feeds_target_flow(step, steps, idx, tools_mgr):
             continue
         try:
             src_args = _tolerant_parse_args(getattr(step, "tool_args_json", "{}") or "{}")
@@ -1339,9 +1566,10 @@ def repair_direct_perception_calls(plan: Any, perception_tool_names=None, tool_r
                 src_args = {}
         except Exception:
             src_args = {}
+        question = _observation_question(step, mission_goal)
         step.tool_name = "perceive_understand"
         step.tool_args_json = _json.dumps({
-            "question": getattr(step, "description", "") or "",
+            "question": question,
             "source_tool": tname,
             "source_args": src_args,
             "format_response": "",
@@ -1893,13 +2121,19 @@ class PlanValidator:
     def build_direct_perception_note(plan: Any, perception_tool_names=None, tool_returns=None) -> Optional[str]:
         """Fait moteur sur les appels perception directs (le juge n'a plus à deviner).
 
-        Liste les étapes concernées et rappelle l'exception pixels : un outil à
-        charge média déclarée peut être appelé en direct sans tuer les pixels.
+        Liste les étapes encore en appel direct (les perceptions non consommées
+        ont déjà été réparées en amont). Rappelle qu'un appel direct est
+        autorisé et qu'un manque d'exploitation devient un avertissement de
+        convergence, jamais un motif de refus du plan.
         """
         ids = find_direct_perception_calls(plan, perception_tool_names, tool_returns)
         if not ids:
             return None
-        return _("Appels perception directs : {ids} (hors exception pixels : charge média déclarée = appel direct légitime, les pixels sont préservés).").format(ids=", ".join(ids))
+        return _(
+            "Appels perception directs : {ids}. Autorisés. Si leur sortie n'est "
+            "pas consommée par une étape suivante, le harnais la signalera à la "
+            "convergence ; ne refusez pas le plan pour ce seul motif."
+        ).format(ids=", ".join(ids))
 
     @staticmethod
     def build_mechanical_perception_criteria_note(plan: Any, perception_tool_names=None) -> Optional[str]:
@@ -1986,7 +2220,6 @@ class PlanValidator:
         malformed = find_malformed_step_args(plan)
         duplicate_ids = find_duplicate_step_ids(plan)
         reserved = find_reserved_plan_tools(plan)
-        direct_perception = find_direct_perception_calls(plan, self._perception_tools, self._tool_returns)
         # Paramètres consommateurs de cible par outil : permet au message de
         # rejet de nommer `output_target_name` (le bon champ) au lieu de
         # `output_variable_name`.
@@ -2008,18 +2241,21 @@ class PlanValidator:
         bad_sources = find_invalid_perceive_sources(plan, self._available_tools)
         incomplete_delegation = find_incomplete_delegated_args(plan, self._tools_manager)
         target_problems = find_target_plan_problems(plan, self._tools_manager)
-        unconsumed = find_unconsumed_perception_outputs(plan, self._perception_tools)
+        unconsumed_steps = find_unconsumed_perception_steps(
+            plan, self._perception_tools, tools_mgr=self._tools_manager
+        )
+        unconsumed = find_unconsumed_perception_outputs(
+            plan, self._perception_tools, tools_mgr=self._tools_manager
+        )
         any_unconsumed = find_unconsumed_any_outputs(plan, self._perception_tools)
         problems = [f"inconnu:{u}" for u in unknown]
         problems += [f"args illisibles étape:{s}" for s in malformed]
         problems += [f"identifiant d'étape dupliqué : {s}" for s in duplicate_ids]
         problems += [f"outil réservé au validateur étape:{s}" for s in reserved]
         problems += [f"référence devinée {u} (jamais de null ni de joker : résolvez avant d'agir)" for u in unresolved]
-        problems += [
-            f"perception directe interdite étape:{s} "
-            "(lire le monde uniquement via perceive_understand)"
-            for s in direct_perception
-        ]
+        # La perception directe n'est plus un refus : elle est autorisee, et
+        # son eventuel manque d'exploitation devient un avertissement de
+        # convergence (voir `_last_unconsumed_warnings` plus bas).
         problems += [
             f"source inconnue {u} (source_tool doit être un outil listé ou utilisez source_data)"
             for u in bad_sources
@@ -2027,13 +2263,14 @@ class PlanValidator:
         problems += [f"délégation incomplète {u}" for u in incomplete_delegation]
         problems += [f"cible invalide {u}" for u in target_problems]
         problems += find_target_kind_mismatches(plan, self._tools_manager)
+        # Un argument déclaré `required` par le schéma et absent est un refus
+        # de l'hôte garanti : le dire avant le dispatch économise une tentative
+        # entière (mission 2 : `vision` sans `mode`). Aucune conclusion si le
+        # schéma ne déclare pas `required`.
+        problems += find_missing_required_args(plan, self._tools_manager)
         # Une marche de frappes (3+ caractères isolés sans observation) est un
         # pari sur des raccourcis, jamais une saisie : refus déterministe.
         problems += find_blind_keystroke_runs(plan, self._tools_manager)
-        # P1-4 : un saut de ligne dans `text` est un risque réel, mais l'outil
-        # expose légitimement `text` ; un refus déterministe brûlait des plans
-        # valides (ex. commande shell terminée par \n). Signal au juge, pas mur.
-        control_char_warnings = find_embedded_control_chars(plan, self._tools_manager)
         # P2 doctrine : la non-consommation ne refuse plus. Signal
         # pour la convergence finale (garde-fou déplacé début→fin).
         if unconsumed:
@@ -2047,7 +2284,17 @@ class PlanValidator:
             except Exception:
                 pass
             try:
-                self._last_unconsumed_warnings = list(unconsumed[:8])
+                # Message ORIENTÉ JUGEMENT (pas d'action : le juge de
+                # convergence ne travaille pas le monde, il tranche).
+                self._last_unconsumed_warnings = [
+                    _(
+                        "Étape {sid} ({tool}) : perception non consommée. "
+                        "L'observation n'a été utilisée par aucune étape suivante ; "
+                        "il est possible que cette information n'ait pas été prise "
+                        "en compte. Soyez vigilant lors de la validation."
+                    ).format(sid=sid, tool=tool)
+                    for sid, tool, _var in unconsumed_steps[:8]
+                ]
             except Exception:
                 pass
         if any_unconsumed:
@@ -2087,8 +2334,6 @@ class PlanValidator:
             )
         if mechanical_note:
             deterministic_warnings.append(mechanical_note)
-        if control_char_warnings:
-            deterministic_warnings.extend(control_char_warnings)
         if find_plan_without_action(plan):
             deterministic_warnings.append(
                 _("Plan sans action matérielle : il lit, analyse ou répond mais "
@@ -2203,11 +2448,47 @@ class PlanValidator:
             )
 
         if not decision.is_conformant:
-            return PlanValidationOutcome(
-                is_valid=False,
-                reason=decision.reason,
-                risk_level=decision.risk_level,
-                irreversibility_flags=decision.irreversibility_flags,
+            # Un refus doit dire sa nature. Si le juge refuse pour un motif NON
+            # BLOQUANT (doute, avertissement déjà listé), le harnais applique sa
+            # propre doctrine : le plan est accepté, le motif devient un
+            # avertissement suivi jusqu'à la convergence finale. Un refus pour
+            # règle cassée ou danger reste un refus.
+            _basis = getattr(decision, "refusal_basis", None)
+            _basis_value = str(getattr(_basis, "value", _basis) or "").strip().lower()
+            _risk_value = str(
+                getattr(decision.risk_level, "value", decision.risk_level) or ""
+            ).strip().lower()
+            _confirms = bool(getattr(decision, "requires_human_confirmation", False))
+            _flags = list(getattr(decision, "irreversibility_flags", None) or [])
+            _non_blocking_refusal = (
+                _basis_value == "non_blocking"
+                and _risk_value != RiskLevel.CRITICAL.value
+                and not _flags
+                and not _confirms
+            )
+            if not _non_blocking_refusal:
+                return PlanValidationOutcome(
+                    is_valid=False,
+                    reason=decision.reason,
+                    risk_level=decision.risk_level,
+                    irreversibility_flags=decision.irreversibility_flags,
+                )
+            _overridden = str(getattr(decision, "reason", "") or "").strip()
+            if _overridden:
+                deterministic_warnings = list(deterministic_warnings) + [
+                    _("Juge (non bloquant) : {reason}").format(reason=_overridden[:600])
+                ]
+                self._last_warnings = list(deterministic_warnings[:10])
+            Logger.warning(
+                "[PlanValidator] ⚖️ Refus NON BLOQUANT converti en avertissement "
+                f"(risque {_risk_value or 'inconnu'}) : {_overridden[:200]}"
+            )
+            Logger.event(
+                "plan_warning_overridden",
+                solver_id=child_solver_id,
+                plan_id=getattr(plan, "plan_id", None),
+                risk_level=_risk_value,
+                reason=_overridden[:500],
             )
 
         # Warnings LLM (jamais bloquants) : ils s'ajoutent aux signaux
@@ -2220,6 +2501,42 @@ class PlanValidator:
         if _decision_warnings:
             deterministic_warnings = list(deterministic_warnings) + _decision_warnings
             self._last_warnings = list(deterministic_warnings[:10])
+
+        # Premisse non prouvee : elle ne part JAMAIS en simple avertissement.
+        # Agir sur une premisse fausse produit un effet faux (clic au mauvais
+        # endroit) ; le plan doit d'abord la prouver ou changer d'approche.
+        _unproven = [
+            item
+            for item in (getattr(decision, "unproven_premises", None) or [])
+            if str(getattr(item, "premise", "") or "").strip()
+        ]
+        if _unproven:
+            _premise_lines = "; ".join(
+                "{step}: {premise}".format(
+                    step=str(getattr(item, "step_id", "") or "?"),
+                    premise=str(getattr(item, "premise", "")).strip()[:300],
+                )
+                for item in _unproven[:5]
+            )
+            try:
+                Logger.event(
+                    "plan_unproven_premise",
+                    solver_id=child_solver_id,
+                    plan_id=getattr(plan, "plan_id", None),
+                    premises=_premise_lines[:1000],
+                )
+            except Exception:
+                pass
+            return PlanValidationOutcome(
+                is_valid=False,
+                reason=_(
+                    "Plan refusé : prémisse(s) non prouvée(s) — {premises}. "
+                    "Ajoute une étape qui prouve la prémisse (inspection ou "
+                    "cible vérifiée) ou change d'approche avant d'agir."
+                ).format(premises=_premise_lines),
+                risk_level=decision.risk_level,
+                irreversibility_flags=decision.irreversibility_flags,
+            )
 
         # Plan partiel : accepté UNIQUEMENT s'il est sûr et récupérable.
         # Les lacunes deviennent un warning pré-exécution, puis la convergence

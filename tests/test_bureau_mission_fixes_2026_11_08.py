@@ -10,7 +10,8 @@ champ computer-use code en dur dans les prompts generiques) :
 5. faits derives du monde (fenetres reduites / avant-plan) ;
 6. re-verification de cible apres selection (`TARGET_MISMATCH`) ;
 7. `alignment_failure.observed` porte le texte vu (pas l'image base64) ;
-8. un saut de ligne dans `text` est un avertissement, plus un refus dur ;
+8. un saut de ligne dans `text` n'est ni refusé ni commenté : le contrat de
+   l'hote dit ce que fait son clavier ;
 9. `retry_rationale` est optionnel et transmis au juge.
 """
 
@@ -32,7 +33,7 @@ from core.plan_models import (
     RiskLevel,
     StepType,
 )
-from core.plan_validator import PlanValidator, find_embedded_control_chars
+from core.plan_validator import PlanValidator
 from core.planner import Planner, repair_missing_target_declarations
 from core.retriever import Retriever
 from core.target_contract import parse_target_contract
@@ -578,7 +579,7 @@ def test_alignment_failure_compacte_les_charges_volumineuses(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8. Caractere de controle : avertissement, plus un refus dur
+# 8. Texte multi-lignes : le harnais ne double-interprete pas le clavier
 # ---------------------------------------------------------------------------
 
 
@@ -608,19 +609,18 @@ class _ToolsForText:
     }
 
 
-def test_find_embedded_control_chars_detecte_la_frappe_multiligne():
+def test_saut_de_ligne_dans_text_n_est_pas_signale():
+    """Le contrat de l'hote dit ce que fait son clavier : le harnais transmet.
+
+    Un avertissement du type « le saut de ligne n'active pas Entree » etait une
+    affirmation sur un hote precis. Quand l'hote garantit la traduction, elle
+    devient fausse et pousse le modele a decouper un texte qui n'en a pas
+    besoin (poeme de la mission 2). Le harnais ne suppose plus rien : ni refus,
+    ni avertissement.
+    """
     plan = Plan(goal="g", steps=[
         _tool_step("step_1", tool="keyboard",
-                   args={"mode": "text", "text": "powershell\n"}),
-    ])
-    hits = find_embedded_control_chars(plan, _ToolsForText())
-    assert hits and "step_1" in hits[0]
-
-
-def test_saut_de_ligne_dans_text_est_un_avertissement_pas_un_refus():
-    plan = Plan(goal="g", steps=[
-        _tool_step("step_1", tool="keyboard",
-                   args={"mode": "text", "text": "powershell -Command \"Clear-RecycleBin -Force\"\n"}),
+                   args={"mode": "text", "text": "ligne1\nligne2"}),
     ])
     validator = PlanValidator(
         llm=_ConformantJudge(),
@@ -630,9 +630,9 @@ def test_saut_de_ligne_dans_text_est_un_avertissement_pas_un_refus():
         available_tools={"keyboard"},
         tools_manager=_ToolsForText(),
     )
-    outcome = asyncio.run(validator.validate(plan, "solver-1", "vider la corbeille"))
+    outcome = asyncio.run(validator.validate(plan, "solver-1", "ecrire un poeme"))
     assert outcome.is_valid, outcome.reason
-    assert any("argument 'text' contient" in w for w in outcome.warnings)
+    assert not any("texte transmis contient" in w for w in outcome.warnings)
 
 
 # ---------------------------------------------------------------------------

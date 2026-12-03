@@ -21,6 +21,10 @@ class RuntimeState:
         self.cancel_requested: bool = False
         self.generation_epoch: int = 0
         self.language = "en"
+        # D'où vient la langue courante : "default", "host_manifest" ou
+        # "runtime.configure". Une langue explicite de configure est prioritaire
+        # et ne doit pas être écrasée par un manifeste enregistré ensuite.
+        self.language_source = "default"
 
         # --- PHASE 3 & 4 : Apprentissage et environnement ---
         self.learner = None

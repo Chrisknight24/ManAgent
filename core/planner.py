@@ -359,7 +359,7 @@ class Planner(Entity):
             if hasattr(self.runtime_state, 'learner') and self.runtime_state.learner:
                 try:
                     advice_result = await self.runtime_state.learner.get_advice(
-                        entity_types=["Planner", "Executor"], goal=goal
+                        entity_types=["Planner", "Executor", "TargetResolver"], goal=goal
                     )
                     if advice_result:
                         self._cached_advice = advice_result

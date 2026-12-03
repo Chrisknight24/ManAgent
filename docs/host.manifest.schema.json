@@ -7,6 +7,10 @@
   "properties": {
     "host_name": { "type": "string", "minLength": 1 },
     "host_version": { "type": "string", "minLength": 1 },
+    "language": {
+      "type": "string",
+      "description": "Optional. Language of the host chat/prompts (code or name: fr, en, French...). Equivalent keys are accepted at root, environment or metadata: language, langue, locale. runtime.configure.language has priority."
+    },
     "capabilities": {
       "type": "array",
       "items": { "type": "string" }

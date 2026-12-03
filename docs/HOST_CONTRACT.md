@@ -57,9 +57,21 @@ Règle : `action` est toujours en minuscules avec un point (`runtime.configure`,
 ```json
 {"type":"request","action":"runtime.configure","payload":{
   "system_prompt":"You are a helpful assistant.",
+  "language":"en",
   "providers":[{"name":"groq","api_key":"gsk_xxx","model":"llama-3.3-70b-versatile"}]
 }}
 ```
+   `language` choisit les prompts `.md` : code court (`fr`, `en`) ou nom
+   (`French`). Priorité : `runtime.configure.language` > manifeste
+   (`language` / `langue` / `locale`, racine, `environment` ou `metadata`) >
+   langue courante. Une langue sans dossier `prompts/<lang>` retombe sur
+   `en`, jamais sur `base` (français) en silence.
+   `system_prompt` est le **persona** de l'hôte. Il doit être écrit dans la
+   langue choisie (ou rester neutre) : le harnais ne le traduit pas. Pour que
+   la langue des réponses reste fiable même si le persona est dans une autre
+   langue, le harnais ajoute à ce persona une directive de langue dérivée de
+   `language` (`LANGUAGE RULE: always answer the user in <langue>`). Le
+   persona n'est jamais remplacé, seule la langue des réponses est fixée.
 2. `host.manifest.register` — déclarer l'hôte (exemple `docs/host.manifest.example.json`).
    Chaque outil déclare `kind` : `"perception"` (lit le monde sans le changer)
    ou `"action"` (le change). Sans `kind` = traité comme action (prudence).
@@ -808,6 +820,65 @@ charge non textuelle (image, audio, PDF...), déclarez-la dans le manifeste,
 par outil, champ `returns` (liste). Vocabulaire imposé : types MIME
 standard (`image/jpeg`, `image/png`, `application/pdf`...), jamais de
 noms propres. Vos noms d'outils et de champs restent libres.
+
+### `required` et codes d'erreur — ce qui se passe AVANT le dispatch
+
+Deux champs du manifeste changent le comportement du harnais, sans qu'aucun
+nom d'outil ne soit connu de lui :
+
+- **`parameters.required`** : un argument listé ici et absent du plan est
+  refusé **avant tout appel**, avec le nom du champ manquant. Si vous ne
+  déclarez pas `required`, ManAgent ne devine rien : votre outil reçoit
+  l'appel et le refuse lui-même (une tentative de plan est alors consommée).
+- **`error.code`** dans le résultat d'outil : un code fermé
+  (`PROVIDER_UNAVAILABLE`, `PROVIDER_QUOTA_EXHAUSTED` par exemple) est lu sur
+  le résultat **et** sur l'enveloppe d'échec de convergence. Un code
+  d'infrastructure classe l'échec comme panne (ni le plan ni la cible ne sont
+  en cause), y compris quand l'action a techniquement réussi. Sans code, le
+  harnais juge le texte seul.
+
+### `kind` et famille `TARGET_*`
+
+Deux lectures génériques, sans qu'aucun nom d'outil ne soit connu :
+
+- **`kind`** (`perception` | `action` | `utility`) décide de ce qui compte comme
+  **action matérielle**. Seul `action` est compté dans le budget d'action et le
+  relecteur de rallonge. Une lecture convergée reste un résultat réel (elle
+  fonde une réponse), mais elle n'est jamais présentée comme une action.
+- **Codes `TARGET_*` / `SURFACE_*`** : par famille (préfixe), un code de
+  ciblage est classé **désalignement** (le monde n'a pas fourni la cible), pas
+  panne d'outil ni faute de plan. Les codes de contrat (`TARGET_REQUIRED`,
+  `TARGET_SCHEMA_INVALID`, `TARGET_PRODUCER_UNSUPPORTED`,
+  `TARGET_PRODUCER_NOT_UTILITY`) restent des refus de contrat avec leur
+  circuit dédié. Ajouter un code `TARGET_MON_FAIT` ne demande aucune
+  modification côté ManAgent : **seul le préfixe compte**, ManAgent ne tient
+  aucune liste de noms. Un code publié sans préfixe (`OFFSCREEN_RECT`,
+  `FOCUS_ON_SELF`, `HOST_NOT_READY`, `TECHNICAL_FAILURE`) reste un échec
+  ordinaire : il ne fabrique ni leçon de ciblage ni tentative non facturée.
+
+ManAgent ne lit **aucune géométrie** de votre payload (`point`, `rect`,
+élément sous le point, fenêtre attendue/résolue). Vérifier que le geste a
+atteint la cible demandée est votre travail : publiez vos propres faits et
+refus nommés, le cerveau les consomme tels quels.
+
+
+### Texte multi-lignes et capacité d'ancrage — le contrat, pas une supposition
+
+- **Un argument texte qui accepte plusieurs lignes les tape réellement.** Si
+  votre outil clavier reçoit `text` et que le texte contient un saut de ligne,
+  c'est à vous de le traduire en frappe de la touche correspondante (ou de
+  déclarer le contraire). ManAgent ne découpe plus le texte à votre place et
+  n'affirme plus ce que fait votre clavier : il transmet le texte tel quel.
+  Un caractère de contrôle silencieusement ignoré produit une saisie
+  tronquée que seul l'hôte peut expliquer (`characters_sent` compte la
+  source, pas les événements).
+- **`anchor_capability`** (facultatif, dans `invariants` d'une zone ou d'une
+  cible) : ce que le monde sait de cette zone — `ui` (élément réel), `image`
+  (rectangle seul, preuve visuelle à la charge du cerveau), `none` (rien de
+  identifiable). Le harnais le transmet **comme preuve** au sélecteur et au
+  vérificateur : déclarer `none` vaut mieux qu'un nom deviné. Ce n'est pas
+  encore une règle déterministe de refus.
+
 ```json
 {"name": "capturer_image", "kind": "perception",
  "parameters": {"type": "object", "properties": {}, "required": []},

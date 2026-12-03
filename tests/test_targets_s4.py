@@ -201,11 +201,13 @@ def test_s4_charset_prefixe_collision_et_nom_variable():
     assert any("cible et variable" in hit for hit in find_target_plan_problems(collision_var, tm))
 
 
-def test_s4_candidates_direct_et_single_enveloppe_refuses():
+def test_s4_candidates_direct_accepte_et_single_enveloppe_refuse():
     tm = _manager()
+    # La perception directe n'est plus refusee par la gate de cibles : son
+    # eventuel manque d'exploitation devient un avertissement de convergence.
     direct = _plan(_step("s1", "scan", {"query": "x"}))
-    assert any("candidates" in hit and "directement" in hit
-               for hit in find_target_plan_problems(direct, tm))
+    assert not any("candidates" in hit and "directement" in hit
+                   for hit in find_target_plan_problems(direct, tm))
 
     wrapped = _plan(_step(
         "s1", "perceive_understand", {"question": "q", "source_tool": "focus"}

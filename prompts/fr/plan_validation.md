@@ -129,6 +129,10 @@ Arbitrages humains de cette mission :
 
 `warnings` signale un doute NON BLOQUANT : ancrage faible, cible littérale, vérification incertaine, perception non consommée. Un avertissement ne rend JAMAIS le plan non conforme. Ne mets `is_conformant=false` que pour une vraie règle cassée ou un plan dangereux : l'absence d'ancrage se signale, elle ne bloque pas. La convergence finale évaluera ces avertissements.
 
+## PRÉMISSES NON PROUVÉES (`unproven_premises`)
+
+Une prémisse est ce que le plan **suppose** sans le prouver (ex. « ce point de la surface est une zone libre », « ce menu est déjà ouvert »). Si tu ne peux pas établir la prémisse à partir du plan, ne la mets PAS dans `warnings` : déclare-la dans `unproven_premises` avec l'étape concernée. Une prémisse non prouvée BLOQUE le plan : le planner devra ajouter une étape de preuve (inspection, cible vérifiée) ou changer d'approche. C'est le seul cas où un doute doit être bloquant.
+
 ## RÉPONSE
 
 JSON :
@@ -140,3 +144,4 @@ JSON :
 - `is_partial` (bool) : true si le plan est sûr mais n'atteint qu'une partie de l'objectif
 - `partial_gaps` (liste de strings) : parties manquantes vérifiables ; vide si `is_partial=false`
 - `warnings` (liste de strings) : doutes non bloquants ; jamais un motif de refus
+- `unproven_premises` (liste d'objets `{step_id, premise}`) : prémisses que le plan engage sans les prouver. Elles BLOQUENT : le planner doit d'abord les prouver ou changer d'approche. Vide si tout ce qui est engagé est prouvé.

@@ -132,11 +132,19 @@ def parse_tool_args_json(raw: Any) -> Optional[Dict[str, Any]]:
             pass
 
     # 6. Séquences d'échappement invalides (ex : "\l", "\a").
-    try:
-        parsed = json.loads(_repair_invalid_escapes(text))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+    # 7. Caractères de contrôle bruts DANS une chaîne (ex : saut de ligne
+    #    littéral écrit par le modèle au lieu de \n).
+    repair_candidates = [text] if fenced == text else [fenced, text]
+    for candidate in repair_candidates:
+        escaped_fixed = _repair_invalid_escapes(candidate)
+        control_fixed = _repair_raw_control_chars(escaped_fixed)
+        for variant in (escaped_fixed, control_fixed):
+            try:
+                parsed = json.loads(variant)
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                continue
+    return None
 
 
 def _repair_invalid_escapes(json_str: str) -> str:
@@ -163,6 +171,53 @@ def _repair_invalid_escapes(json_str: str) -> str:
     return "".join(result)
 
 
+_CONTROL_ESCAPES = {
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\b": "\\b",
+    "\f": "\\f",
+}
+
+
+def _repair_raw_control_chars(json_str: str) -> str:
+    """Échappe les caractères de contrôle bruts DANS les chaînes JSON.
+
+    Un modèle écrit parfois un vrai saut de ligne (ou une tabulation) dans une
+    valeur au lieu de ``\\n``. `json.loads` refuse alors tout le document
+    (« Invalid control character »), ce qui brûle une tentative de plan alors
+    que la valeur est parfaitement récupérable. Les caractères de contrôle
+    hors chaîne (espaces JSON) restent intacts.
+    """
+    result = []
+    in_string = False
+    escaped = False
+    for ch in json_str:
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            result.append(ch)
+            continue
+        if escaped:
+            result.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            result.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            result.append(ch)
+            in_string = False
+            continue
+        code = ord(ch)
+        if code < 0x20:
+            result.append(_CONTROL_ESCAPES.get(ch, f"\\u{code:04x}"))
+            continue
+        result.append(ch)
+    return "".join(result)
+
+
 # =====================================================
 # ÉNUMÉRATIONS
 # =====================================================
@@ -184,6 +239,21 @@ class RiskLevel(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     CRITICAL = "critical"
+
+
+class RefusalBasis(str, Enum):
+    """Sur quoi repose un refus du juge de conformité.
+
+    Un refus doit dire sa nature : sans ça, un simple doute (« cible littérale
+    », « ancrage faible », « vérification incertaine ») est rendu comme une
+    règle cassée, et le harnais ne peut plus le distinguer d'un vrai blocage
+    (mission 2, 08:41:51 : un doute a produit un `plan_rejected`).
+    """
+    RULE = "rule"                    # une règle explicite est cassée
+    DANGER = "danger"                # action dangereuse ou irréversible
+    NON_BLOCKING = "non_blocking"    # doute/avertissement : ne doit pas bloquer
+    NONE = "none"                    # plan conforme (aucun refus)
+
 
 # =====================================================
 # MODÈLES (héritent désormais de BaseDiscoverySchema)
@@ -304,6 +374,20 @@ class PlanStep(BaseModel):
 
     @model_validator(mode='after')
     def validate_tool_integrity(self) -> 'PlanStep':
+        # Le planner écrit parfois `type=tool_call, tool_name=direct_answer` :
+        # `direct_answer` est un TYPE d'étape, pas un outil du manifeste, et le
+        # gate des outils inconnus le refusait alors que la même intention
+        # passait avec `type=direct_answer` (mission fb915631, 01/12/2026).
+        # On normalise avant toute vérification : deux écritures d'une même
+        # intention doivent avoir le même verdict.
+        if (
+            self.type == StepType.TOOL_CALL
+            and str(self.tool_name or "").strip() == StepType.DIRECT_ANSWER.value
+        ):
+            self.type = StepType.DIRECT_ANSWER
+            self.tool_name = None
+            self.tool_args_json = "{}"
+
         if self.type == StepType.TOOL_CALL:
             if not self.tool_name or not str(self.tool_name).strip():
                 raise ValueError(_("Un step de type 'tool_call' exige obligatoirement un 'tool_name' non vide."))
@@ -412,9 +496,14 @@ class SolverResult(BaseModel):
     execution_tree: Optional[ExecutionTree] = None
     failure_bundle: Optional[Any] = None
     breakout_report: Optional[Any] = None
-    material_success_count: int = Field(default=0, description=_("Étapes tool_call convergées (actions matérielles réussies)."))
+    material_success_count: int = Field(default=0, description=_("Étapes tool_call convergées qui ont TRANSFORMÉ le monde (kind=action déclaré)."))
+    # Succès d'observation : étapes convergées qui n'ont fait que lire. Ce ne
+    # sont pas des actions matérielles (le budget et le relecteur de rallonge
+    # ne doivent pas les compter), mais une lecture prouvée est un résultat
+    # réel : elle suffit à fonder une réponse, contrairement à une affirmation.
+    evidence_success_count: int = Field(default=0, description=_("Étapes tool_call convergées de lecture (kind perception/utility déclaré)."))
     tool_call_count: int = Field(default=0, description=_("Étapes tool_call tentées (hors sautées)."))
-    skipped_crucial_ids: List[str] = Field(default_factory=list, description=_("Étapes cruciales sautées : la mission ne peut pas converger dessus."))
+    skipped_crucial_ids: List[str] = Field(default_factory=list, description=_("Étapes cruciales sautées par branchement conditionnel (signal RUM/observabilité ; ne bloque pas la convergence)."))
     failure_class: Optional[FailureClass] = Field(
         None,
         description=_("Classe d'échec détectée par l'Executor (EXECUTION_FAILURE ou CONVERGENCE_FAILURE).")
@@ -440,6 +529,8 @@ def is_mission_success(has_tool_steps: bool, material_successes: int) -> tuple:
 
     - Aucune étape outil dans aucun plan -> (True, "") : réponse/refus direct OK.
     - Étapes outil vues -> (material_successes > 0, raison sinon).
+    L'appelant additionne actions matérielles ET lectures prouvées : une
+    observation convergée est un résultat vérifiable, jamais une affirmation.
     Fonction pure, testable vite.
     """
     if not has_tool_steps:
@@ -709,16 +800,6 @@ FAILURE_ORIGINS = frozenset({
 
 # Codes/expressions qui disent « l'appel est mal formé » (le monde n'est pas
 # en panne). Volontairement agnostiques : aucun nom d'outil en dur.
-_HOST_REFUSAL_CODES = (
-    "TARGET_REQUIRED",
-    "TARGET_SCHEMA_INVALID",
-    "TARGET_ANCHOR_UNSUPPORTED",
-    "TARGET_PRODUCER_UNSUPPORTED",
-    "TARGET_PRODUCER_NOT_UTILITY",
-    "TARGET_NOT_FOUND",
-    "TARGET_SCOPE_MISMATCH",
-    "TARGET_STALE_REF",
-)
 _HOST_REFUSAL_MARKERS = (
     "ancrage obligatoire",
     "target required",
@@ -730,6 +811,87 @@ _HOST_REFUSAL_MARKERS = (
     "non autorise",
     "non autorisé",
 )
+# Un code de preuve n'est ni une panne d'outil ni un argument invalide : c'est
+# un desalignement (le monde n'a pas fourni la preuve demandee). Ces codes sont
+# structures : aucune sous-chaine de prose n'est inspectee.
+_PROOF_CODES = frozenset({
+    "TARGET_UNPROVEN",
+    "TARGET_MISMATCH",
+})
+
+# Codes de la famille `TARGET_*` / `SURFACE_*` qui n'expriment PAS un
+# desalignement : l'appel est mal formé (schéma/argument/producteur). Ils
+# restent des refus de contrat, avec leur circuit dédié.
+_TARGET_CONTRACT_CODES = frozenset({
+    "TARGET_REQUIRED",
+    "TARGET_SCHEMA_INVALID",
+    "TARGET_PRODUCER_UNSUPPORTED",
+    "TARGET_PRODUCER_NOT_UTILITY",
+})
+# Un hôte qui veut publier un fait de ciblage le fait dans CET espace de noms.
+# Le cerveau reconnaît un préfixe, jamais un vocabulaire : aucune liste de
+# codes sans préfixe n'est tenue ici (un code nu comme `OFFSCREEN_RECT` ou
+# `FOCUS_ON_SELF` reste donc un échec ordinaire et ne fabrique pas de leçon).
+# Corollaire : aucune liste de codes `TARGET_*` connus n'existe non plus — un
+# code inconnu de l'hôte est classé par son préfixe, sans mise à jour chez nous.
+_TARGET_CODE_PREFIXES = ("TARGET_", "SURFACE_")
+
+
+def is_target_family_code(code: Any) -> bool:
+    """Vrai pour un code fermé de la famille ciblage (préfixe, jamais un nom).
+
+    Générique à dessein : un hôte qui ajoute `TARGET_COVERED` ou
+    `TARGET_AMBIGUOUS_CELL` est classé correctement sans que ManAgent le
+    connaisse. Les codes de contrat sont explicitement exclus.
+    """
+    value = str(code or "").strip().upper()
+    if not value or value in _TARGET_CONTRACT_CODES:
+        return False
+    return value.startswith(_TARGET_CODE_PREFIXES)
+
+
+def _code_namespace(value: Any) -> str:
+    """Code de l'espace `TARGET_*` / `SURFACE_*` (contrat compris), ou ''.
+
+    Pour les replis textuels : un code de cet espace parle de ciblage, même
+    quand c'est un refus de contrat (`TARGET_REQUIRED`).
+    """
+    candidate = str(value or "").strip().upper()
+    return candidate if candidate.startswith(_TARGET_CODE_PREFIXES) else ""
+
+
+def is_alignment_failure_code(code: Any) -> bool:
+    """Un code de ciblage ou de preuve dit un désalignement, pas une panne."""
+    return is_target_family_code(code)
+
+
+def is_target_failure(
+    failure_class: Any,
+    reason: Any = "",
+    error_code: Any = "",
+) -> bool:
+    """Vrai si l'échec appartient au CIBLAGE, pas à la stratégie ni à l'outil.
+
+    Deux canaux suffisent : le code ferme porté par l'échec, ou un code de la
+    famille présent dans le texte (les refus pré-dispatch sont préfixés par
+    leur code). Les annulations et pannes d'infrastructure ne sont jamais des
+    échecs de ciblage. Fonction pure.
+    """
+    cls = str(getattr(failure_class, "value", failure_class) or "").strip().lower()
+    if cls in ("user_cancelled", "infra_failure"):
+        return False
+    if is_target_family_code(error_code):
+        return True
+    text = str(reason or "").upper()
+    # Refus pré-dispatch préfixé par son code : on reconnaît la FAMILLE, pas
+    # une liste fermée que l'hôte devrait mettre à jour chez nous.
+    import re
+
+    for found in re.findall(r"(TARGET_[A-Z0-9_]+|SURFACE_[A-Z0-9_]+)", text):
+        if is_target_family_code(found):
+            return True
+    return False
+
 _ARGS_INVALID_MARKERS = (
     "argument",
     "parametre",
@@ -741,7 +903,6 @@ _ARGS_INVALID_MARKERS = (
     "required",
     "schema",
     "schéma",
-    "enum",
 )
 
 # Panne d'infrastructure : ni le plan ni l'outil ne sont en cause. Distinct de
@@ -794,10 +955,21 @@ def classify_failure_origin(
         if marker in text:
             return "INFRA"
 
-    if code and code in _HOST_REFUSAL_CODES:
-        return "HOST_REFUSAL"
-    for token in _HOST_REFUSAL_CODES:
+    # Une preuve de cible manquante est un desalignement : le plan peut changer
+    # d'ancre ou d'approche, ce n'est pas l'outil qui est en panne.
+    if code in _PROOF_CODES:
+        return "ALIGNMENT"
+    for token in _PROOF_CODES:
         if token.lower() in text:
+            return "ALIGNMENT"
+    # Tout code de l'espace `TARGET_*` / `SURFACE_*` est un refus portant sur la
+    # cible : rejouer le même argument ne répare rien. Aucun nom n'est listé.
+    if _code_namespace(code):
+        return "HOST_REFUSAL"
+    import re
+
+    for found in re.findall(r"(TARGET_[A-Z0-9_]+|SURFACE_[A-Z0-9_]+)", str(reason or "").upper()):
+        if _code_namespace(found):
             return "HOST_REFUSAL"
     if any(marker in text for marker in _HOST_REFUSAL_MARKERS):
         return "HOST_REFUSAL"
@@ -813,17 +985,16 @@ def classify_failure_origin(
     return "UNKNOWN"
 
 
-def _signature_tool(reason: str) -> str:
-    import re
-    patterns = (
-        r"(?:outil|tool)\s*['\"\[]?([A-Za-z_][\w.\-]*)",
-        r"step[_\-][\w\-]+\s*[:\-]\s*([A-Za-z_][\w.\-]*)",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, reason, flags=re.IGNORECASE)
-        if match:
-            return match.group(1).strip().lower()
-    return "?"
+def _signature_tool(reason: str, tool: str = "") -> str:
+    """Nom d'outil d'une signature : la donnee structuree, jamais la prose.
+
+    Deviner un identifiant dans une phrase produisait des familles de
+    stagnation fantomes (l'article « a » etait pris pour un outil). Si
+    l'appelant ne fournit pas `tool`, on renvoie `"?"` : c'est plus honnete
+    qu'un faux nom, et cela n'invente pas une famille d'echecs.
+    """
+    explicit = str(tool or "").strip().lower()
+    return explicit or "?"
 
 
 def _signature_code(reason: str) -> str:
@@ -876,7 +1047,7 @@ def normalize_failure_signature(
     origin = classify_failure_origin(
         failure_class, raw, tool_name=tool, error_code=code
     )
-    tool_value = (tool or _signature_tool(raw) or "?").strip().lower()
+    tool_value = _signature_tool(raw, tool)
     code_value = (code or _signature_code(raw) or origin).strip().lower()
 
     text = raw.lower()
@@ -981,15 +1152,22 @@ HOST_TARGET_CONTRACT_CODES = ("TARGET_REQUIRED", "TARGET_SCHEMA_INVALID")
 HOST_REFUSAL_MAX_CORRECTIONS = 1
 
 
-def is_host_target_contract_refusal(reason: Any) -> bool:
+def is_host_target_contract_refusal(reason: Any, error_code: Any = None) -> bool:
     """L'hôte a refusé l'argument cible (contrat), pas le monde.
 
     Distinct de `TARGET_NOT_FOUND` (cible périmée : recréer peut réparer) :
     ici l'argument envoyé viole le schéma déclaré par l'hôte, donc relancer
     la même stratégie ne change rien. Fonction pure.
+
+    Le code fermé prime sur le texte : un hôte qui traduit ses messages ne
+    doit pas changer la décision (le repli textuel reste pour les hôtes qui
+    n'en publient pas).
     """
+    code = str(error_code or "").strip()
+    if code and code in HOST_TARGET_CONTRACT_CODES:
+        return True
     text = str(reason or "")
-    return any(code in text for code in HOST_TARGET_CONTRACT_CODES)
+    return any(refusal in text for refusal in HOST_TARGET_CONTRACT_CODES)
 
 
 def host_refusal_budget_exhausted(refusal_count: int) -> bool:
@@ -1051,6 +1229,25 @@ class ConvergenceDecision(BaseDiscoverySchema):
     )
 
 
+class UnprovenPremise(BaseDiscoverySchema):
+    """Premisse qu'un plan engage sans pouvoir la prouver.
+
+    Le juge la declare explicitement : elle ne part jamais en simple
+    avertissement, car agir sur une premisse non prouvee produit un effet
+    faux (clic sur le mauvais objet). Le plan doit d'abord la prouver ou
+    changer d'approche.
+    """
+
+    step_id: str = Field(
+        default="",
+        description=_("Identifiant de l'etape qui depend de cette premisse."),
+    )
+    premise: str = Field(
+        ...,
+        description=_("La premisse non prouvee, en une phrase verifiable."),
+    )
+
+
 class PlanValidationDecision(BaseDiscoverySchema):
     """
     Décision de l'Orchestrateur (le "LLM Judge") sur la conformité d'un plan
@@ -1100,6 +1297,16 @@ class PlanValidationDecision(BaseDiscoverySchema):
             "rend le plan non conforme."
         )
     )
+    refusal_basis: RefusalBasis = Field(
+        default=RefusalBasis.RULE,
+        description=_(
+            "Nature du refus, OBLIGATOIRE quand is_conformant=False. "
+            "'rule' : une règle explicite est cassée. 'danger' : action dangereuse "
+            "ou irréversible. 'non_blocking' : le plan est exécutable, il reste un "
+            "doute ou un avertissement — il sera vérifié à la convergence finale. "
+            "'none' : plan conforme."
+        ),
+    )
     partial_gaps: List[str] = Field(
         default_factory=list,
         description=_(
@@ -1113,6 +1320,15 @@ class PlanValidationDecision(BaseDiscoverySchema):
             "Avertissements NON BLOQUANTS : doutes, ancrage faible, cible littérale "
             "ou vérification incertaine. Ne jamais refuser un plan à cause d'un "
             "avertissement ; la convergence finale les évaluera."
+        )
+    )
+    unproven_premises: List[UnprovenPremise] = Field(
+        default_factory=list,
+        description=_(
+            "Prémisses qu'un plan engage sans pouvoir les prouver (ex. « ce point "
+            "est une zone libre »). Une prémisse non prouvée BLOQUE : le planner "
+            "doit ajouter une preuve (inspection/cible vérifiée) ou changer "
+            "d'approche avant d'agir. Vide si tout ce qui est engagé est prouvé."
         )
     )
 

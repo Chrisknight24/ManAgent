@@ -53,6 +53,10 @@ from core.targets import target_is_live
 MAX_DEPTH = SOLVER_MAX_DEPTH
 MAX_EXECUTION_TRIES = SOLVER_MAX_EXECUTION_TRIES
 MAX_PREEXECUTION_FAILURES = SOLVER_MAX_PREEXECUTION_FAILURES
+# Un echec d'alignement/perception sans action materielle ne consomme pas le
+# budget d'ACTION. Cette borne separee evite la boucle sterile tout en
+# laissant au plan le temps de changer d'ancre ou d'approche.
+MAX_ALIGNMENT_FREE_TRIES = 2
 
 
 def build_mission_convergence_payload(verdict: str, detail: str, full_report: str, mission_id: str) -> Dict[str, Any]:
@@ -694,6 +698,9 @@ class Solver(Supervisor, Entity):
                 success = False
                 final_result = None
                 final_verified_in_loop = False
+                # Réponse honnête après échecs : mission clôturée en échec, mais
+                # avec le texte du modèle (voir plus bas, `mission_honest_refusal`).
+                honest_end = False
                 execution_attempt = 0
                 max_allowed = MAX_EXECUTION_TRIES
                 attempt_counter = 0
@@ -726,6 +733,7 @@ class Solver(Supervisor, Entity):
                 # tentative, quel que soit le chemin de sortie (rejet avant
                 # exécution ou échec d'exécution). Évite d'oublier un `continue`.
                 self._attempt_failed_emitted: set = set()
+                self._alignment_free_used = 0
 
                 while True:
                     if self.runtime_state.cancel_requested:
@@ -916,6 +924,28 @@ class Solver(Supervisor, Entity):
                                         _past_failures.append(_txt)
                                 except Exception:
                                     pass
+                                # Perceptions non consommées : le planner suivant
+                                # doit savoir qu'une info du monde a peut-être été
+                                # ignorée, pour ne pas replanifier à l'aveugle.
+                                try:
+                                    _perc_store = getattr(
+                                        self.runtime_state,
+                                        "perception_warnings_by_solver",
+                                        None,
+                                    )
+                                    _perc_warns = (
+                                        list(_perc_store.get(self.id, None) or [])
+                                        if isinstance(_perc_store, dict)
+                                        else []
+                                    )
+                                    for _w in _perc_warns[-3:]:
+                                        _txt = f"- (perception) {str(_w).strip()}"
+                                        if _txt in _seen_reasons:
+                                            continue
+                                        _seen_reasons.add(_txt)
+                                        _past_failures.append(_txt)
+                                except Exception:
+                                    pass
                                 proposed_plan = await self.planner.propose_plan(
                                     goal=self.goal,
                                     context=self.context,
@@ -923,7 +953,10 @@ class Solver(Supervisor, Entity):
                                     variable_registry=self.variable_registry,
                                     candidate_skills=getattr(self, "_candidate_skills", []) or [],
                                     enable_world_pd=attempt_counter > 1,
-                                    previous_failures="\n".join(_past_failures[-3:]),
+                                    # -6 (et non -3) pour que le motif d'échec
+                                    # ET les avertissements (cible/perception)
+                                    # restent visibles ensemble.
+                                    previous_failures="\n".join(_past_failures[-6:]),
                                 )
                             self.current_attempt.proposed_plan = proposed_plan.model_dump(mode='json')
                             self.current_attempt.advice_injected = getattr(self.planner, "_cached_advice", None) or None
@@ -1002,22 +1035,9 @@ class Solver(Supervisor, Entity):
                             # tuait la mission sur-le-champ, sans consommer le
                             # budget de tentatives (run 16/11 : un 503 au Plan
                             # = mission morte, 8 clés jamais essayées).
-                            _why = _("Fournisseur IA indisponible : {}").format(
-                                provider_error
+                            self._record_provider_outage(
+                                provider_error, attempt_counter, fail_history
                             )
-                            self.current_attempt.ended_at = time.time()
-                            self.current_attempt.outcome = "failed"
-                            self.current_attempt.failure_class = FailureClass.INFRA_FAILURE
-                            self.current_attempt.failure_reason = _why
-                            self._record_failure(
-                                fail_history, FailureClass.INFRA_FAILURE, _why, 0
-                            )
-                            Logger.warning(
-                                f"[Solver:{self.id}] 🔌 {_why} — tentative "
-                                f"{attempt_counter} classée infrastructure, "
-                                "replanification tentée."
-                            )
-                            self.context += _("\n[Échec] {}.").format(_why)
                             continue
 
                         if self.runtime_state.cancel_requested:
@@ -1049,10 +1069,25 @@ class Solver(Supervisor, Entity):
                                 reason="direct_answer only"
                             )
                         else:
-                            validation_outcome = await self.validate_plan(
-                                proposed_plan, self.id, previous_attempts=previous_attempts,
-                                plan_id=plan_id, strategy=decision.refined_strategy,
-                            )
+                            try:
+                                validation_outcome = await self.validate_plan(
+                                    proposed_plan, self.id, previous_attempts=previous_attempts,
+                                    plan_id=plan_id, strategy=decision.refined_strategy,
+                                )
+                            except (
+                                ProviderServiceUnavailableError,
+                                ProviderQuotaExhaustedError,
+                            ) as provider_error:
+                                # Le juge de conformité est un appel LLM comme un
+                                # autre : un 503 pendant le jugement ne dit rien
+                                # du plan. Sans ce filet, l'exception sortait de
+                                # la boucle et tuait la mission APRÈS la
+                                # planification (mission 2, 08:57:24 et 08:58:05 :
+                                # fournisseur muet -> plan jeté -> mission morte).
+                                self._record_provider_outage(
+                                    provider_error, attempt_counter, fail_history
+                                )
+                                continue
                             is_valid = bool(validation_outcome)
                             rejection_reason = getattr(
                                 validation_outcome, "reason", _("Plan refusé par le superviseur")
@@ -1127,32 +1162,59 @@ class Solver(Supervisor, Entity):
                         self.context = result.final_context
                         self.current_attempt.ended_at = time.time()
 
-                        # Étapes cruciales sautées : pas de convergence dessus.
-                        # (Avant : SKIPPED comptait comme convergé, même sur erreur.)
+                        # Étapes cruciales sautées : `is_crucial` ne sert QU'AU
+                        # RUM (mise en avant pour le Présentateur). Une étape
+                        # sautée par une condition légitime n'est PAS un échec :
+                        # les branches exclusives d'un plan conditionnel en
+                        # sautent toujours une. Une condition cassée, elle, fait
+                        # échouer l'étape AVANT la convergence et reste un
+                        # défaut de plan (cf. Executor._evaluate_condition).
                         _skipped_crucial = list(getattr(result, "skipped_crucial_ids", None) or [])
                         if result.status == ExecutionStatus.SUCCESS and _skipped_crucial:
-                            _why = _("Étape(s) cruciale(s) sautée(s) : {} — pas de convergence.").format(
-                                ", ".join(_skipped_crucial[:5]))
-                            Logger.error(f"[Solver:{self.id}] ❌ {_why}")
-                            self.current_attempt.outcome = "failed"
-                            self.current_attempt.failure_class = FailureClass.EXECUTION_FAILURE
-                            self.current_attempt.failure_reason = _why
-                            self.context += _("\n[Échec] {}.").format(_why)
-                            self._record_failure(fail_history, FailureClass.EXECUTION_FAILURE, _why, result)
-                            continue
+                            Logger.info(
+                                f"[Solver:{self.id}] ℹ️ Étape(s) cruciale(s) sautée(s) par "
+                                f"branchement conditionnel : {', '.join(_skipped_crucial[:5])} "
+                                f"(RUM conservé, pas de blocage de convergence)."
+                            )
 
+                        _plan_tool_steps = 0
+                        _plan_material = 0
+                        _plan_evidence = 0
                         try:
-                            seen_tool_steps_total += sum(
+                            _plan_tool_steps = sum(
                                 1 for s in (proposed_plan.steps or [])
                                 if getattr(getattr(s, "type", None), "value", getattr(s, "type", None)) == "tool_call"
                             )
-                            material_success_total += int(getattr(result, "material_success_count", 0) or 0)
+                            _plan_material = int(getattr(result, "material_success_count", 0) or 0)
+                            _plan_evidence = int(getattr(result, "evidence_success_count", 0) or 0)
+                            # Cumuls : observabilité/télémétrie seulement. Le
+                            # verdict anti faux-succès, lui, porte sur le PLAN
+                            # COURANT (voir plus bas).
+                            seen_tool_steps_total += _plan_tool_steps
+                            material_success_total += _plan_material
                         except Exception:
                             pass
+                        # Un echec d'alignement sans action materielle ne
+                        # consomme pas le budget d'action : c'est une lecture
+                        # qui n'a pas prouve le monde, pas une tentative de
+                        # mission perdue. Borne separee, jamais infinie.
+                        if (
+                            result.status != ExecutionStatus.SUCCESS
+                            and getattr(result, "failure_class", None)
+                            == FailureClass.ALIGNMENT_FAILURE
+                            and _plan_material == 0
+                            and self._alignment_free_used < MAX_ALIGNMENT_FREE_TRIES
+                        ):
+                            self._alignment_free_used += 1
+                            execution_attempt = max(0, execution_attempt - 1)
+                            try:
+                                self.current_attempt.counts_toward_budget = False
+                            except Exception:
+                                pass
                         if result.status == ExecutionStatus.SUCCESS:
                             from core.plan_models import is_mission_success, is_suspect_final_answer
                             _ok, _why = is_mission_success(
-                                seen_tool_steps_total > 0, material_success_total
+                                _plan_tool_steps > 0, _plan_material + _plan_evidence
                             )
                             if not _ok:
                                 Logger.error(f"[Solver:{self.id}] ❌ Faux-succès bloqué : {_why}")
@@ -1168,6 +1230,40 @@ class Solver(Supervisor, Entity):
                                     Logger.warning(f"[Solver:{self.id}] ⚠️ Réponse finale sans outil après échecs : vérification STRICTE (monde frais exigé).")
                                 _fok, _fwhy = await self._verify_mission_convergence(result, strict=_suspect)
                                 if not _fok:
+                                    # Réponse honnête (aucune action revendiquée)
+                                    # après des échecs déjà constatés : replanifier
+                                    # ne peut pas réparer un but inatteignable.
+                                    # On clôt la mission en ÉCHEC (jamais en
+                                    # succès) mais on rend la réponse du modèle
+                                    # au lieu d'un « échec définitif » muet.
+                                    # Mission 1 : 3 plans brûlés de 08:17:39 à
+                                    # 08:27:46 pour finir sans aucune réponse.
+                                    if _suspect and len(fail_history) >= 2:
+                                        Logger.warning(
+                                            f"[Solver:{self.id}] 🕊️ Réponse honnête après échecs : "
+                                            f"mission clôturée sans nouvel essai ({_fwhy})."
+                                        )
+                                        try:
+                                            Logger.event(
+                                                "mission_honest_refusal",
+                                                solver_id=self.id,
+                                                reason=str(_fwhy)[:500],
+                                            )
+                                        except Exception:
+                                            pass
+                                        self.current_attempt.outcome = "failed"
+                                        self.current_attempt.failure_class = FailureClass.CONVERGENCE_FAILURE
+                                        self.current_attempt.failure_reason = _fwhy
+                                        try:
+                                            self._attempt_failed_emitted.add(self.current_attempt.plan_id)
+                                            self._emit_attempt_event(
+                                                "attempt_failed", self.current_attempt, _fwhy
+                                            )
+                                        except Exception:
+                                            pass
+                                        final_result = result
+                                        honest_end = True
+                                        break
                                     Logger.error(f"[Solver:{self.id}] ❌ Vérification finale (tour {execution_attempt}) : {_fwhy} — nouvel essai.")
                                     self.current_attempt.outcome = "failed"
                                     self.current_attempt.failure_class = FailureClass.CONVERGENCE_FAILURE
@@ -1189,6 +1285,13 @@ class Solver(Supervisor, Entity):
                                 self.current_attempt.failure_class = FailureClass.EXECUTION_FAILURE
                             self.current_attempt.failure_reason = result.error_reason or _("Échec d'exécution")
                             self.current_attempt.target_entity = result.target_entity or "Executor"
+                            # Code ferme : le learner adresse la leçon depuis
+                            # un fait, jamais depuis une prose ou un nom d'outil.
+                            _result_code = str(
+                                getattr(result, "error_code", "") or ""
+                            ).strip()
+                            if _result_code:
+                                self.current_attempt.error_code = _result_code
                             self.last_failure_bundle = getattr(result, "failure_bundle", None)
                             self.last_breakout_report = getattr(result, "breakout_report", None)
                             Logger.warning(f"[Solver:{self.id}] 🔄 Échec exécution (Tentative {execution_attempt}/{max_allowed}). Raison : {result.error_reason}")
@@ -1256,7 +1359,33 @@ class Solver(Supervisor, Entity):
                             # ne l'a pas publie. Replanifier a l'identique ne
                             # peut pas reparer cette liaison, et les succes
                             # `target` repetes ne sont pas un vrai progres.
-                            if is_nonretryable_contract_failure(result.error_reason):
+                            # Un refus de contrat pre-dispatch n'est pas une
+                            # raison de fermer le disjoncteur des le 1er essai.
+                            # Tant que le plan n'a produit AUCUN progres materiel
+                            # et que l'echec n'a pas encore ete rejoue a
+                            # l'identique, la tentative d'alignement gratuite
+                            # reste due : replanifier avec le refus en contexte
+                            # (autre ancre/producteur, ou abandon honnete) est
+                            # une vraie chance de correction. Le disjoncteur ne
+                            # s'ouvre que sur progres materiel reel ou recidive
+                            # stricte.
+                            _contract_refusal = is_nonretryable_contract_failure(
+                                result.error_reason
+                            )
+                            _same_failure_replayed = (
+                                len(fail_history) >= 2
+                                and fail_history[-1][0] == fail_history[-2][0]
+                            )
+                            if _contract_refusal and not (
+                                _plan_material > 0 or _same_failure_replayed
+                            ):
+                                Logger.info(
+                                    f"[Solver:{self.id}] Refus de contrat sans progres "
+                                    "materiel : une tentative d'alignement reste due."
+                                )
+                            if _contract_refusal and (
+                                _plan_material > 0 or _same_failure_replayed
+                            ):
                                 _contract_why = _(
                                     "Abandon : référence de cible non liée avant "
                                     "dispatch. Replanifier à l'identique ne peut pas "
@@ -1279,7 +1408,10 @@ class Solver(Supervisor, Entity):
                             # argument qui viole le schéma déclaré. On autorise
                             # UNE correction ciblée (le planner voit l'erreur),
                             # puis on abandonne au 2e refus.
-                            if is_host_target_contract_refusal(result.error_reason):
+                            if is_host_target_contract_refusal(
+                                result.error_reason,
+                                getattr(result, "error_code", None),
+                            ):
                                 _host_target_refusals += 1
                                 try:
                                     Logger.event(
@@ -1310,6 +1442,23 @@ class Solver(Supervisor, Entity):
                                     break
 
                 self.execution_tree.ended_at = time.time()
+
+                if honest_end and final_result is not None and not success:
+                    # La mission n'est PAS un succès (aucune action vérifiée),
+                    # mais l'utilisateur reçoit la réponse du modèle et la raison
+                    # du refus au lieu d'un « échec définitif » sans contenu.
+                    self.execution_tree.status = "failed"
+                    if self.current_attempt and self.current_attempt.ended_at is None:
+                        self.current_attempt.ended_at = time.time()
+                    if getattr(self, "depth", 0) == 0:
+                        await self._handle_skill_lifecycle_post_execution(is_success=False)
+                        await self._emit_stats_snapshot()
+                    final_result.status = ExecutionStatus.FAILED
+                    final_result.execution_tree = self.execution_tree
+                    final_result.error_reason = _(
+                        "But non atteint (réponse honnête du modèle) : {why}"
+                    ).format(why=self.current_attempt.failure_reason if self.current_attempt else "")
+                    return final_result
 
                 if success and final_result is not None:
                     # Vérification finale ROOT : le but est-il VRAIMENT atteint ?
@@ -1864,7 +2013,11 @@ class Solver(Supervisor, Entity):
             if str(name).endswith("started"):
                 counts_toward_budget: Optional[bool] = None
             else:
-                counts_toward_budget = str(failure_value or "") not in non_budget
+                explicit = getattr(attempt, "counts_toward_budget", None)
+                counts_toward_budget = (
+                    bool(explicit) if explicit is not None
+                    else str(failure_value or "") not in non_budget
+                )
             fields = {
                 "solver_id": self.id,
                 "attempt_number": getattr(attempt, "attempt_number", None),
@@ -1881,6 +2034,34 @@ class Solver(Supervisor, Entity):
             Logger.event(name, **fields)
         except Exception:
             pass
+
+    def _record_provider_outage(
+        self, provider_error: BaseException, attempt_counter: int, fail_history
+    ) -> None:
+        """Panne fournisseur : échec d'INFRASTRUCTURE, jamais un échec de plan.
+
+        Point d'entrée UNIQUE pour les deux endroits où le fournisseur peut
+        tomber — pendant la planification et pendant le jugement de conformité.
+        Sans ce partage, le second chemin laissait l'exception sortir de la
+        boucle et tuait la mission (mission 2 : 08:57:24, 08:58:05).
+
+        Elle n'est imputée ni au plan ni à la cible ; les disjoncteurs existants
+        (quota ×2, infra ×3) s'occupent de l'arrêt propre.
+        """
+        why = _("Fournisseur IA indisponible : {}").format(provider_error)
+        try:
+            self.current_attempt.ended_at = time.time()
+            self.current_attempt.outcome = "failed"
+            self.current_attempt.failure_class = FailureClass.INFRA_FAILURE
+            self.current_attempt.failure_reason = why
+        except Exception:
+            pass
+        self._record_failure(fail_history, FailureClass.INFRA_FAILURE, why, 0)
+        Logger.warning(
+            f"[Solver:{self.id}] 🔌 {why} — tentative {attempt_counter} "
+            "classée infrastructure, replanification tentée."
+        )
+        self.context += _("\n[Échec] {}.").format(why)
 
     @staticmethod
     def _record_failure(fail_history, failure_class, reason, result_or_material) -> None:

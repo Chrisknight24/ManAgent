@@ -37,7 +37,7 @@ Le champ `output` d'une décision `mission` est le **seul et unique contrat cogn
   ✅ **Exigé** : `"Décrire ce qui est visible à l'écran : fenêtres ouvertes (titre et état), icônes de la barre des tâches, heure affichée. Un résumé clair. Réponds en français."`
 
 ### 🌍 Langue de réponse :
-- Termine TOUJOURS le `refined_goal` par : `Réponds à l'utilisateur en <langue de son message>.` (ex : `Réponds en français.`). Sans cette ligne, la réponse finale risque de sortir dans la mauvaise langue.
+- Termine TOUJOURS le `refined_goal` par : `Réponds à l'utilisateur en {% if response_language %}{{ response_language }}{% else %}français{% endif %}.` Sans cette ligne, la réponse finale risque de sortir dans la mauvaise langue.
 
 ---
 

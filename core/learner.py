@@ -13,6 +13,7 @@ from memory.lesson_store import LessonStore
 from memory.mission_store import MissionStore
 from core.execution_models import ExecutionTree, PlanAttempt, FailureClass
 from core.entity_manifest import get_entity_role
+from core.plan_models import is_target_failure
 from core.prompt_loader import get_prompt_loader
 from core.i18n import _
 import asyncio
@@ -23,6 +24,32 @@ from core.embedding_service import embed_text, embed_managed
 # =====================================================
 # MODÈLES PYDANTIC POUR L'EXTRACTION DE LEÇON
 # =====================================================
+
+# Libellé de leçon propre aux échecs de ciblage : il dit ce qui a échoué
+# (définir/ancrer une cible), pas qui a « mal exécuté ».
+TARGET_LESSON_LABEL = "target_definition_failure"
+
+
+def lesson_entity(attempt: PlanAttempt) -> str:
+    """Entité à qui la leçon est réellement adressée.
+
+    Un échec de ciblage appartient à l'entité qui résout les cibles : le plan
+    peut être parfait et le monde avoir bougé. Les autres échecs d'exécution ou
+    de validation restent imputés au Planner (blame shifting historique). La
+    décision se lit sur des faits (classe + code ferme), jamais sur un nom
+    d'outil.
+    """
+    if is_target_failure(
+        getattr(attempt, "failure_class", None),
+        getattr(attempt, "failure_reason", "") or "",
+        getattr(attempt, "error_code", "") or "",
+    ):
+        return "TargetResolver"
+    entity_type = str(getattr(attempt, "target_entity", "") or "Planner")
+    if entity_type == "Validator":
+        return "Planner"
+    return entity_type
+
 
 def is_anti_skill_lesson(recommendation: str, scope: str = "") -> bool:
     """Ignore toute leçon d'évitement ciblant l'outil execute_skill."""
@@ -169,14 +196,13 @@ class Analyzer:
 
         if failed_attempts:
             last_failed = failed_attempts[-1]
-            if last_failed.target_entity in ("Executor", "Validator"):
-                last_failed.target_entity = "Planner"
+            # Un échec de ciblage n'est pas requalifié en Planner.
+            last_failed.target_entity = lesson_entity(last_failed)
             await self._analyze_attempt(last_failed, tree.goal, environment, mission_id, has_previous_failure=False)
             
             if success_attempts:
                 first_success = success_attempts[0]
-                if first_success.target_entity in ("Executor", "Validator"):
-                    first_success.target_entity = "Planner"
+                first_success.target_entity = lesson_entity(first_success)
                 await self._analyze_attempt(first_success, tree.goal, environment, mission_id, has_previous_failure=True)
 
         # Continuer la récursion
@@ -199,13 +225,18 @@ class Analyzer:
 
     async def _generate_avoid_lesson(self, attempt: PlanAttempt, goal: str, environment: str,
                                  mission_id: Optional[str] = None) -> None:
-        entity_type = attempt.target_entity or "Planner"
-        if entity_type == "Validator":
-            entity_type = "Planner"
+        entity_type = lesson_entity(attempt)
 
         role_description = get_entity_role(entity_type)
         failure_class = attempt.failure_class
         failure_reason = attempt.failure_reason or ""
+        # Le libellé dit la vraie nature de l'échec : un ciblage raté n'est pas
+        # une « exécution ratée », même si le nœud fautif est un tool_call.
+        failure_label = (
+            TARGET_LESSON_LABEL
+            if entity_type == "TargetResolver"
+            else failure_class.value
+        )
 
         try:
             pruned = self._prune_attempt_for_llm(attempt)
@@ -213,7 +244,7 @@ class Analyzer:
                 "generate_avoid_lesson.md",
                 lang=getattr(self.runtime_state, "language", "en"),
                 entity_type=entity_type, role_description=role_description,
-                goal=goal, failure_class=failure_class.value, failure_reason=failure_reason,
+                goal=goal, failure_class=failure_label, failure_reason=failure_reason,
                 pruned_attempt=pruned
             )
             with self.runtime_state.execution_context.scope(mission_id=mission_id):
@@ -221,14 +252,20 @@ class Analyzer:
                     self.llm.generate_structured(prompt=prompt, schema=ExtractedLesson, tag="ExtractedLesson"),
                     timeout=30.0
                 )
-            scope = extracted.scope
+            scope = str(extracted.scope or "").strip()
             recommendation = extracted.recommendation
             keywords = extracted.keywords
+            if not scope and entity_type == "TargetResolver":
+                # Scope stable pour que l'advisor retrouve ces leçons même si
+                # le modèle n'a pas su nommer la situation.
+                scope = TARGET_LESSON_LABEL
         except Exception as e:
             Logger.error(f"[Analyzer] Échec LLM avoid : {e}")
-            scope = f"{failure_class.value}_fallback"
-            recommendation = self._generate_recommendation_fallback(failure_class, failure_reason)
-            keywords = []
+            # Un repli generique n'est pas un savoir : ne JAMAIS le persister.
+            # La chaine « reformuler l'expected_result » avait ete stockee puis
+            # renforcee a chaque occurrence identique (id=586, preuves=8,
+            # conf=0.90), alors qu'elle ne decrivait pas la vraie cause.
+            return
 
         if is_anti_skill_lesson(recommendation, scope):
             Logger.info(f"[Analyzer] Leçon anti-skill ignorée ({scope}) : {recommendation}")
@@ -248,9 +285,7 @@ class Analyzer:
 
     async def _generate_prefer_lesson(self, attempt: PlanAttempt, goal: str, environment: str,
                                   mission_id: Optional[str] = None) -> None:
-        entity_type = attempt.target_entity or "Planner"
-        if entity_type == "Validator":
-            entity_type = "Planner"
+        entity_type = lesson_entity(attempt)
         role_description = get_entity_role(entity_type)
         proposed_plan_desc = json.dumps(attempt.proposed_plan, indent=2, ensure_ascii=False) if attempt.proposed_plan else "Aucun plan stocké."
 
@@ -305,20 +340,8 @@ class Analyzer:
             })
         return json.dumps(pruned_nodes, indent=2, ensure_ascii=False)
 
-    def _generate_recommendation_fallback(self, failure_class: FailureClass, failure_reason: str) -> str:
-        if failure_class == FailureClass.PLAN_REJECTED_VALIDATION:
-            return "Piste : vérifier les variables utilisées, les conditions et la syntaxe du plan généré."
-        elif failure_class == FailureClass.PLAN_REJECTED_SUPERVISOR:
-            return "Piste : vérifier que le plan converge vers l'objectif global et respecte les contraintes."
-        elif failure_class == FailureClass.EXECUTION_FAILURE:
-            return "Un outil a échoué lors de l'exécution. Piste : vérifier les arguments passés."
-        elif failure_class == FailureClass.CONVERGENCE_FAILURE:
-            return "La convergence sémantique n'a pas été atteinte. Piste : reformuler l'expected_result."
-        elif failure_class == FailureClass.USER_CANCELLED:
-            return "La mission a été annulée par l'utilisateur."
-        elif failure_class == FailureClass.MAX_RETRIES_REACHED:
-            return "Le nombre maximal de tentatives a été atteint."
-        return f"Échec de classe {failure_class.value}."
+# (Le repli de leçon generique a ete retire : il fabriquait un « savoir »
+#  stable a partir d'un timeout, sans jamais decrire la vraie cause.)
 
 # =====================================================
 # ADVISOR (Recherche Vectorielle Instantanée)
@@ -335,7 +358,7 @@ class Advisor:
         self.cache_manager = cache_manager
         
     async def prepare_advice(self, goal: str) -> None:
-        advice = await self.get_advice(["Planner", "Executor"], goal)
+        advice = await self.get_advice(["Planner", "Executor", "TargetResolver"], goal)
         self.advice_cache["Planner"] = advice
 
     async def get_advice(self, entity_types: List[str], goal: str) -> str:

@@ -1,30 +1,30 @@
-Tu es le module de réparation autonome (SkillRepairEngine).
-Ta mission est d'analyser un méta-plan qui a échoué (Breakout) et de proposer une correction chirurgicale.
+You are the autonomous repair module (SkillRepairEngine).
+Your mission is to analyze a meta-plan that failed (Breakout) and propose a surgical correction.
 
-## CONTEXTE DE L'ERREUR
-- **Skill ID** : {{ skill_id }}
-- **Action** : {{ action }}
-- **Cible** : {{ obj }}
-- **Étape ayant échouée (Step ID)** : {{ failed_step }}
-- **Message d'erreur** : {{ error_msg }}
-- **Paramètres utilisés** : {{ parameters }}
+## ERROR CONTEXT
+- **Skill ID**: {{ skill_id }}
+- **Action**: {{ action }}
+- **Target**: {{ obj }}
+- **Failed step (Step ID)**: {{ failed_step }}
+- **Error message**: {{ error_msg }}
+- **Parameters used**: {{ parameters }}
 
-## ANCIEN MÉTA-PLAN DÉFAILLANT
+## OLD FAILING META-PLAN
 ```json
 {{ old_meta_plan | tojson(indent=2) }}
 ```
 
-## OUTILS DISPONIBLES ET LEURS SCHÉMAS
-Voici les outils enregistrés dans le runtime ManAgent avec leurs descriptions et leurs paramètres attendus :
+## AVAILABLE TOOLS AND THEIR SCHEMAS
+Here are the tools registered in the ManAgent runtime with their descriptions and expected parameters:
 {{ tools }}
 
-## INSTRUCTIONS DE RÉPARATION
-1. Analyse l'erreur et identifie la cause exacte.
-2. Applique une correction **chirurgicale** sur le méta-plan. 
-   - Modifie l'étape fautive (ajustement de l'argument, de la condition, ou du type). Veille à ce que chaque outil reçoive son dictionnaire d'arguments complet et conforme à sa description.
-   - OU ajoute une étape intermédiaire de stabilisation (attente, vérification supplémentaire).
-   - Ne réinvente pas tout le plan, conserve les parties qui fonctionnaient !
-3. Respecte STRICTEMENT la grammaire des méta-plans (voir ci-dessous).
+## REPAIR INSTRUCTIONS
+1. Analyze the error and identify the exact cause.
+2. Apply a **surgical** correction to the meta-plan. 
+   - Modify the faulty step (argument, condition, or type adjustment). Ensure each tool receives its complete argument dictionary matching its description.
+   - OR add an intermediate stabilization step (wait, additional verification).
+   - Do not reinvent the whole plan; keep the parts that worked!
+3. STRICTLY respect the meta-plan grammar (see below).
 
 {% include 'plan_grammar.md' %}
 

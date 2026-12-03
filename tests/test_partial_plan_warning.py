@@ -80,6 +80,19 @@ def test_complete_plan_is_not_partial():
     assert out.partial_gaps == []
 
 
+def test_unproven_premise_blocks_the_plan():
+    out = _validate(
+        _outcome(
+            unproven_premises=[
+                SimpleNamespace(step_id="step_1", premise="ce point est une zone libre")
+            ]
+        )
+    )
+    assert bool(out) is False
+    assert "prémisse" in out.reason.lower()
+    assert "step_1" in out.reason
+
+
 def test_stale_gaps_are_ignored_when_plan_is_complete():
     out = _validate(_outcome(is_partial=False, partial_gaps=["vieux warning"]))
     assert bool(out) is True

@@ -1,23 +1,23 @@
-# EXTRACTION DE SIGNATURES
+# SIGNATURE EXTRACTION
 
-Tu es un module spécialisé dans l'extraction de missions simples à partir d'un objectif.
+You are a module specialized in extracting simple missions from an objective.
 
-## OBJECTIF DE LA TÂCHE
+## TASK OBJECTIVE
 {{ goal }}
 
-## CONTEXTE
+## CONTEXT
 {{ context }}
 
 ## INSTRUCTIONS
 
-- Extrais les missions simples (action + objet + desired_state) contenues dans l'objectif.
-- Les valeurs `action` et `object` doivent **TOUJOURS être en anglais**, sans guillemets, sans parenthèses et sans ponctuation superflue.
-- `action` : Verbe simple à l'infinitif en anglais (ex: `open`, `close`, `launch`, `click`, `type`, `press`).
-- `object` : Cible directe simple en anglais (ex: `run dialog box`, `start menu`, `notepad`, `browser`).
-- Si l'objectif est dans une autre langue (ex: français), traduis les termes en anglais de manière directe et standard.
-- Le champ `desired_state` est facultatif (ex: `open`, `closed`). Ne le renseigne que s'il est explicitement mentionné.
-- Ne fais pas de suppositions sur l'état final si ce n'est pas précisé.
+- Extract the simple missions (action + object + desired_state) contained in the objective.
+- The values of `action` and `object` must **ALWAYS be in English**, without quotes, parentheses, or superfluous punctuation.
+- `action`: Simple verb in English infinitive (e.g., `open`, `close`, `launch`, `click`, `type`, `press`).
+- `object`: Simple direct target in English (e.g., `run dialog box`, `start menu`, `notepad`, `browser`).
+- If the objective is in another language (e.g., French), translate the terms into English directly and standardly.
+- The `desired_state` field is optional (e.g., `open`, `closed`). Fill it only if explicitly mentioned.
+- Do not make assumptions about the final state if it is not specified.
 
-## RÉPONSE
+## RESPONSE
 
-Génère une liste de signatures structurées au format JSON.
+Generate a list of structured signatures in JSON format.

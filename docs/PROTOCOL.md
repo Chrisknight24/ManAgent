@@ -156,7 +156,8 @@ Skills : `checkpoint.reached`, `breakout.occurred`, `execution.completed`, `skil
 Embeddings : `embedding.download_started/finished/error/cancelled`, `embedding.active_changed`, `host.manifest_updated`.
 Séquence : l'hôte appelle `embeddings.catalog` juste après `runtime.configured` (attendre `runtime.ready` sinon).
 Apprentissage : `learner.analyze_started/finished`, `discovery.session_start/step/session_end`.
-Validation : `plan_validation_decision` (chaque validation : `solver_id`, `is_valid`, `reason`, `risk_level`, confirmations — portail + juge, stable).
+Validation : `plan_validation_decision` (chaque validation : `solver_id`, `is_valid`, `reason`, `risk_level`, confirmations — portail + juge, stable). Le juge qualifie son refus (`refusal_basis` : `rule` / `danger` / `non_blocking`) ; un refus `non_blocking` ne bloque pas : le plan part avec le motif versé aux avertissements (`plan_warning_overridden`).
+Fin honnête : `mission_honest_refusal` (réponse du modèle sans action après ≥ 2 échecs : la mission se clôt en échec avec le texte du modèle, sans brûler un plan de plus).
 Convergence : `convergence.check` basse fréquence (fin de mission + échec : `verdict`, `detail` 1 phrase, `full` texte complet pour popup Détails, `mission_id` + `step_id` si échec en cours).
 Compteurs : `stats.snapshot` en fin de mission (même contenu que `stats.get` global : tokens + troncatures).
 

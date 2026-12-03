@@ -19,6 +19,7 @@ except ImportError:
     FileSystemLoader = None
 
 from utils.logger import Logger
+from core.language import available_prompt_languages, pick_available_language
 
 
 def args_signature(params: Any) -> str:
@@ -192,7 +193,47 @@ class PromptLoader:
         self.base_dir = base_dir
         self.default_lang = default_lang
         self.env_cache: Dict[str, Any] = {}
-        
+        self._available_langs_cache: Optional[set] = None
+
+    def _available_langs(self) -> set:
+        """Dossiers de langue réellement présents sous ``prompts/``."""
+        if self._available_langs_cache is None:
+            self._available_langs_cache = available_prompt_languages(self.base_dir)
+        return self._available_langs_cache
+
+    def _resolve_lang(self, lang: Optional[str]) -> str:
+        """Dossier de prompts à charger pour la langue demandée.
+
+        Une langue non supportée retombe sur ``en`` (ou la langue par défaut
+        du loader) au lieu de rendre silencieusement ``prompts/base``, qui est
+        en français. ``lang=None`` conserve le comportement historique
+        (``default_lang``).
+        """
+        return pick_available_language(
+            lang, self._available_langs(), default=self.default_lang
+        )
+
+    def _non_french_fallback(self, lang: str) -> str:
+        """Langue de repli en cas d'échec de rendu, sans retomber sur ``fr``.
+
+        ``base`` et ``fr`` sont français : un appelant qui a demandé ``en`` ne
+        doit jamais recevoir du français à cause d'une erreur de rendu. On
+        replie sur ``en`` (ou sur la langue par défaut si elle n'est ni ``fr``
+        ni ``base``), sinon on laisse l'erreur remonter.
+        """
+        requested = (lang or "").strip().lower()
+        available = self._available_langs()
+        candidates = []
+        if requested != "en" and "en" in available:
+            candidates.append("en")
+        default = (self.default_lang or "").strip().lower()
+        if (
+            default not in ("", "fr", "base", requested)
+            and default in available
+        ):
+            candidates.append(default)
+        return candidates[0] if candidates else ""
+
     def _get_env(self, lang: str):
         """Retourne l'environnement Jinja2 pour une langue donnée."""
         if not JINJA2_AVAILABLE:
@@ -312,8 +353,9 @@ class PromptLoader:
         Charge un template et le rend avec les variables fournies.
         Protège de façon agnostique le contexte contre les références circulaires.
         """
-        if lang is None:
+        if lang is None or (isinstance(lang, str) and not lang.strip()):
             lang = self.default_lang
+        lang = self._resolve_lang(lang)
 
         # Assainissement préventif des variables de contexte
         def _safe_ctx(val: Any, seen: set) -> Any:
@@ -338,9 +380,17 @@ class PromptLoader:
             try:
                 return self._fallback_render(template_name, lang, safe_kwargs)
             except Exception as e:
-                if lang != self.default_lang:
+                fallback = self._non_french_fallback(lang)
+                if fallback:
                     try:
-                        return self._fallback_render(template_name, self.default_lang, safe_kwargs)
+                        rendered = self._fallback_render(
+                            template_name, fallback, safe_kwargs
+                        )
+                        Logger.warning(
+                            f"[PromptLoader] '{template_name}' illisible en "
+                            f"'{lang}', repli sur '{fallback}' : {e}"
+                        )
+                        return rendered
                     except Exception:
                         pass
                 Logger.error(f"[PromptLoader] Impossible de charger '{template_name}' via fallback : {e}")
@@ -353,12 +403,17 @@ class PromptLoader:
             self._maybe_record(template_name, lang, rendered, safe_kwargs)
             return rendered
         except Exception as e:
-            if lang != self.default_lang:
+            fallback = self._non_french_fallback(lang)
+            if fallback:
                 try:
-                    env_default = self._get_env(self.default_lang)
-                    template = env_default.get_template(template_name)
+                    env_fallback = self._get_env(fallback)
+                    template = env_fallback.get_template(template_name)
                     rendered = template.render(**safe_kwargs)
-                    self._maybe_record(template_name, self.default_lang, rendered, safe_kwargs)
+                    self._maybe_record(template_name, fallback, rendered, safe_kwargs)
+                    Logger.warning(
+                        f"[PromptLoader] '{template_name}' illisible en "
+                        f"'{lang}', repli sur '{fallback}' : {e}"
+                    )
                     return rendered
                 except Exception:
                     pass

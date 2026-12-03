@@ -9,6 +9,9 @@ msgstr ""
 msgid "\n\n--- REGISTRE (MÉTADONNÉES) ---\n"
 msgstr ""
 
+msgid "\n\n--- ÉTAPES SAUTÉES (BRANCHEMENT) ---\n"
+msgstr ""
+
 msgid "\n\n[RUPTURE DE SKILL DÉTECTÉE (Breakout)]\n- Checkpoints déjà validés et acquis : {}\n- Étape/Action en échec : {}\n- Cause de la rupture : {}\n- DIRECTIVE DE REPLANIFICATION : Ne recommencez pas les actions couvertes par les checkpoints déjà validés. Reprenez le plan à partir du point d'échec avec des primitives atomiques ou une voie alternative."
 msgstr ""
 
@@ -222,7 +225,13 @@ msgstr ""
 msgid "Abandon : référence de cible non liée avant dispatch. Replanifier à l'identique ne peut pas réparer la liaison runtime."
 msgstr ""
 
+msgid "Absence détectée : l'outil dit 'true' mais le texte dit que l'élément est absent (marqueur '{}', offset {}, extrait : « {} »)."
+msgstr ""
+
 msgid "Absence détectée : l'outil dit 'true' mais le texte dit que l'élément est absent. Raison : {}"
+msgstr ""
+
+msgid "Absence détectée : le texte dit que l'élément est absent (marqueur '{}', offset {}, extrait : « {} »)."
 msgstr ""
 
 msgid "Absence détectée : le texte dit que l'élément est absent. Raison : {}"
@@ -292,6 +301,9 @@ msgid "Appel de {tool}"
 msgstr ""
 
 msgid "Appels perception directs : {ids} (hors exception pixels : charge média déclarée = appel direct légitime, les pixels sont préservés)."
+msgstr ""
+
+msgid "Appels perception directs : {ids}. Autorisés. Si leur sortie n'est pas consommée par une étape suivante, le harnais la signalera à la convergence ; ne refusez pas le plan pour ce seul motif."
 msgstr ""
 
 msgid "Arbitre : {}"
@@ -441,6 +453,9 @@ msgstr ""
 msgid "Bundle d'échec de skill le cas échéant"
 msgstr ""
 
+msgid "But non atteint (réponse honnête du modèle) : {why}"
+msgstr ""
+
 msgid "But non atteint."
 msgstr ""
 
@@ -507,6 +522,9 @@ msgstr ""
 msgid "Cible '{label}' non prouvee pour « {q} » : {why}. Aucune action sans preuve positive."
 msgstr ""
 
+msgid "Cible '{label}' non verifiable : l'hote ne fournit aucune preuve exploitable ({why})."
+msgstr ""
+
 msgid "Cible '{target}' invalide pour registry."
 msgstr ""
 
@@ -559,6 +577,9 @@ msgid "Clé candidate inconnue : {key!r}"
 msgstr ""
 
 msgid "Clé locale inconnue : {key!r}"
+msgstr ""
+
+msgid "Code d'erreur fermé de l'échec, tel que publié par l'outil ou le gate de cible."
 msgstr ""
 
 msgid "Code d'erreur fermé renvoyé par l'hôte ou l'outil, quand il est disponible."
@@ -628,6 +649,9 @@ msgid "Début du solver"
 msgstr ""
 
 msgid "Décision de routage invalide."
+msgstr ""
+
+msgid "Décris ce que tu observes, en lien avec l'objectif : {subject}. Indique aussi quelles actions permettraient d'atteindre cet objectif."
 msgstr ""
 
 msgid "Défaut de planification : expected_result doit valoir 'true', 'false' ou 'any', mais vaut '{}'."
@@ -771,6 +795,9 @@ msgstr ""
 msgid "ID du solver parent (si enfant)"
 msgstr ""
 
+msgid "Identifiant de l'etape qui depend de cette premisse."
+msgstr ""
+
 msgid "Identifiant exact d'un Skill disponible et pré-qualifié (ex: 'domaine.action.cible')"
 msgstr ""
 
@@ -786,6 +813,9 @@ msgstr ""
 msgid "Identifiants d'étape dupliqués : {ids}. Chaque étape doit avoir un id unique (les ids servent de nom de variable : $@_data_<id>, $@_bool_<id>)."
 msgstr ""
 
+msgid "Image '{source}' non analysable : {reason}. Aucune description visuelle n'est possible ; le fichier doit être ré-attaché ou fourni dans un format image valide."
+msgstr ""
+
 msgid "Image/donnée typée '{}' ({}). Passez '$@_{}' à llm_analyze_data pour analyse visuelle."
 msgstr ""
 
@@ -799,6 +829,9 @@ msgid "Inconnu"
 msgstr ""
 
 msgid "Indice precedent"
+msgstr ""
+
+msgid "Juge (non bloquant) : {reason}"
 msgstr ""
 
 msgid "Justification courte, une phrase."
@@ -907,6 +940,9 @@ msgid "La génération du rapport final a échoué ; une piste est de renforcer 
 msgstr ""
 
 msgid "La perception '{tool}' a échoué : {err}"
+msgstr ""
+
+msgid "La premisse non prouvee, en une phrase verifiable."
 msgstr ""
 
 msgid "La question d'investigation est vide."
@@ -1134,6 +1170,9 @@ msgstr ""
 msgid "Lit une tranche spécifique de lignes d'un asset."
 msgstr ""
 
+msgid "Localisateur '{label}' accepte sous reserve (reversible) : {why}"
+msgstr ""
+
 msgid "Meilleur score matériel : {} action(s) réussie(s)."
 msgstr ""
 
@@ -1204,6 +1243,9 @@ msgid "N'utilisez que les outils listés et les skills en PRODUCTION, avec des a
 msgstr ""
 
 msgid "N'utilisez que les outils listés et les skills en PRODUCTION."
+msgstr ""
+
+msgid "Nature du refus, OBLIGATOIRE quand is_conformant=False. 'rule' : une règle explicite est cassée. 'danger' : action dangereuse ou irréversible. 'non_blocking' : le plan est exécutable, il reste un doute ou un avertissement — il sera vérifié à la convergence finale. 'none' : plan conforme."
 msgstr ""
 
 msgid "Niveau de risque perçu du plan, indépendamment de sa conformité."
@@ -1341,6 +1383,9 @@ msgstr ""
 msgid "Plan proposé (dict sérialisable) pour cette tentative"
 msgstr ""
 
+msgid "Plan refusé : prémisse(s) non prouvée(s) — {premises}. Ajoute une étape qui prouve la prémisse (inspection ou cible vérifiée) ou change d'approche avant d'agir."
+msgstr ""
+
 msgid "Plan refusé par le superviseur"
 msgstr ""
 
@@ -1375,6 +1420,9 @@ msgid "Profondeur dans l'arbre (0 pour root)"
 msgstr ""
 
 msgid "Provider {provider_id} introuvable."
+msgstr ""
+
+msgid "Prémisses qu'un plan engage sans pouvoir les prouver (ex. « ce point est une zone libre »). Une prémisse non prouvée BLOQUE : le planner doit ajouter une preuve (inspection/cible vérifiée) ou changer d'approche avant d'agir. Vide si tout ce qui est engagé est prouvé."
 msgstr ""
 
 msgid "Question"
@@ -1435,6 +1483,12 @@ msgid "Rejet matériel : L'outil a renvoyé le statut '{}', mais le plan exigeai
 msgstr ""
 
 msgid "Rejet matériel : L'outil a renvoyé une erreur non structurée, même si le plan acceptait toute valeur ('any')."
+msgstr ""
+
+msgid "Rejet matériel : l'outil a refusé le ciblage ({}). 'any' accepte une valeur, jamais l'absence de valeur produite."
+msgstr ""
+
+msgid "Rejet matériel : l'outil a échoué sans produire de valeur (sortie d'erreur). 'any' accepte une valeur, jamais un échec de production."
 msgstr ""
 
 msgid "Remplissez ce champ UNIQUEMENT si les métadonnées disponibles ne suffisent pas à répondre et que vous avez besoin d'investiguer une donnée précise (ex: valeur d'une variable, historique d'une mission). Indiquez alors le type de données (data_type), la cible (target) et le goal technique (technical_goal) correspondant. Si les données disponibles suffisent, laissez ce champ à None."
@@ -1998,6 +2052,9 @@ msgstr ""
 msgid "la correspondance exacte n'a pas ete prouvee"
 msgstr ""
 
+msgid "la mission en cours"
+msgstr ""
+
 msgid "low, medium ou high : confiance dans ce verdict."
 msgstr ""
 
@@ -2136,6 +2193,9 @@ msgstr ""
 msgid "Étape {idx} de type 'tool' sans tool_name"
 msgstr ""
 
+msgid "Étape {sid} ({tool}) : perception non consommée. L'observation n'a été utilisée par aucune étape suivante ; il est possible que cette information n'ait pas été prise en compte. Soyez vigilant lors de la validation."
+msgstr ""
+
 msgid "Étape {sid} : frappe du caractère unique {char!r}. Un raccourci n'est prouvé que si le menu est ouvert par une étape et si l'élément visé est nommé dans une observation ; sinon préférez une cible nommée."
 msgstr ""
 
@@ -2145,7 +2205,16 @@ msgstr ""
 msgid "Étapes cruciales sautées : la mission ne peut pas converger dessus."
 msgstr ""
 
+msgid "Étapes cruciales sautées par branchement conditionnel (signal RUM/observabilité ; ne bloque pas la convergence)."
+msgstr ""
+
 msgid "Étapes tool_call convergées (actions matérielles réussies)."
+msgstr ""
+
+msgid "Étapes tool_call convergées de lecture (kind perception/utility déclaré)."
+msgstr ""
+
+msgid "Étapes tool_call convergées qui ont TRANSFORMÉ le monde (kind=action déclaré)."
 msgstr ""
 
 msgid "Étapes tool_call tentées (hors sautées)."

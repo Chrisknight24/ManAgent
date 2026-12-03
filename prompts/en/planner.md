@@ -99,7 +99,7 @@ A `tool_call` needs a `tool_name` copied from TOOLS. One action = one `tool_call
 
 With `perceive_understand`. It reads and explains in one step.
 `source_tool` = exact copy of a listed host tool that reads the world (`[perception]` or candidate producer). Never invent a name. Without one: `source_data` or `direct_answer`. Write in `question` everything the answer must contain.
-Host tools are **raw data sources**: their name or description does not tell you what to conclude. Only `perceive_understand` interprets the result in the mission context. Never call a perception tool directly.
+Host tools are **raw data sources**: their name or description does not tell you what to conclude. Only `perceive_understand` interprets the result in the mission context. A direct call to a perception tool is allowed, but its result must be used; otherwise the harness will report it at convergence.
 **Repair the world, do not re-read it**: if a perception shows the element is missing or wrong, the next step acts to fix it (or honestly explains why it cannot); it does not repeat the same read.
 If you use uncertain-effect tools with no world reading after them, a final perception check will probably be required: write it or own the risk.
 If the expected effect is subtle (appearing element, modified text in an area), set `verify_with` to the matching `[perception]` tool; otherwise `get_world_state` applies by default.
@@ -124,9 +124,11 @@ Illustrative examples: always copy a real `[perception]` tool name from TOOLS, n
 
 Goal: say if the Example window is open.
 
-- step_1, `tool_call`, `perceive_understand`, `{"question": "Is an Example window open? Answer yes or no.", "source_tool": "<A_[perception]_TOOL_FROM_TOOLS>", "source_args": {}, "format_response": "yes or no"}`
-- step_2, `direct_answer`, `The Example window is open.`, `execute_if` = `$@_data_step_1 == "yes"`
-- step_3, `direct_answer`, `The Example window is closed.`, `execute_if` = `$@_data_step_1 == "no"`
+- step_1, `tool_call`, `perceive_understand`, `{"question": "Is an Example window open? Answer yes or no.", "source_tool": "<A_[perception]_TOOL_FROM_TOOLS>", "source_args": {}, "format_response": "yes or no"}`, `expected_result` = `any`
+- step_2, `direct_answer`, `The Example window is open.`, `execute_if` = `$@_bool_step_1 == True`
+- step_3, `direct_answer`, `The Example window is closed.`, `execute_if` = `$@_bool_step_1 == False`
+
+A yes/no perception returns its VERDICT on `$@_bool_step_N` (True = yes, False = no). `expected_result: "any"` accepts "no" as a legitimate value: it is not a failure. Do not branch on `$@_data_step_N == "yes"`/`"no"` — on "no", `data` may hold a fallback description instead of the exact word.
 
 {% if targets_enabled %}
 ## EXAMPLE 3: anchor then act
@@ -142,7 +144,7 @@ Goal: say if the Example window is open.
 - [ ] Every variable comes from an earlier step.
 - [ ] Every `execute_if` follows one of the two forms.
 - [ ] The world is read only with `perceive_understand`.
-- [ ] Every `perceive_understand` output is read by a later `execute_if` ($@_data_step_N == "yes"/"no") or passed as an argument to a later step — otherwise warning in final convergence, never a refusal.
+- [ ] Every `perceive_understand` output is read by a later `execute_if` ($@_bool_step_N == True/False for a yes/no) or passed as an argument to a later step — otherwise warning in final convergence, never a refusal.
 - [ ] No analysis after `perceive_understand` without a reason.
 - [ ] No `abstract_task` for one action or to inspect a variable.
 - [ ] No `output_variable_name` inside `tool_args_json`.

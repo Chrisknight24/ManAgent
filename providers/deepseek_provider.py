@@ -12,6 +12,7 @@ import aiohttp
 import json
 import asyncio
 from core.i18n import _
+from utils.json_utils import loads_lenient
 from providers.base_provider import (
     BaseProvider,
     ProviderQuotaExhaustedError,
@@ -235,10 +236,21 @@ class DeepSeekProvider(BaseProvider):
         if media_parts:
             user_content = [{"type": "text", "text": prompt}]
             for p in media_parts:
-                user_content.append({
-                    "type": "text",
-                    "text": f"[Fichier/Document joint: {p['filename']} ({p['mime_type']}, {p['size_bytes']} octets)]"
-                })
+                if p["is_image"]:
+                    # DeepSeek (deepseek-flash) accepte les images au meme
+                    # format OpenAI-compatible : data URI dans `image_url`.
+                    # Sans ce part, l'image etait remplacee par un placeholder
+                    # texte et le modele repondait a l'aveugle (mission
+                    # CondiFlow 2026-12-01).
+                    user_content.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{p['mime_type']};base64,{p['base64_data']}"}
+                    })
+                else:
+                    user_content.append({
+                        "type": "text",
+                        "text": f"[Document joint: {p['filename']} ({p['mime_type']}, {p['size_bytes']} octets)]"
+                    })
             messages.append({"role": "user", "content": user_content})
         else:
             messages.append({"role": "user", "content": prompt})
@@ -285,6 +297,6 @@ class DeepSeekProvider(BaseProvider):
                     clean_none(item)
             return obj
 
-        parsed_data = json.loads(raw_json_str)
+        parsed_data = loads_lenient(raw_json_str)
         cleaned_data = clean_none(parsed_data)
         return response_schema.model_validate_json(json.dumps(cleaned_data))

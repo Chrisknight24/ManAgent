@@ -99,7 +99,7 @@ Un `tool_call` exige un `tool_name` recopié de OUTILS. Une action = un `tool_ca
 
 Avec `perceive_understand`. Il lit et explique en une étape.
 `source_tool` = recopie exacte d'un outil hôte listé qui lit le monde (`[perception]` ou producteur de candidates). N'invente aucun nom. Sans un tel outil : `source_data` ou `direct_answer`. Écris dans `question` tout ce que la réponse doit contenir.
-Les outils hôte sont des **sources de données brutes** : leur nom ou leur description ne te dit pas ce que tu dois en conclure. Seul `perceive_understand` interprète le résultat dans le contexte de la mission. N'appelle jamais un outil de perception en direct.
+Les outils hôte sont des **sources de données brutes** : leur nom ou leur description ne te dit pas ce que tu dois en conclure. Seul `perceive_understand` interprète le résultat dans le contexte de la mission. Un appel direct à un outil de perception reste autorisé, mais son résultat doit être exploité ; sinon le harnais le signalera à la convergence.
 **Réparer le monde, pas le relire** : si une perception montre que l'élément manque ou est faux, l'étape suivante agit pour corriger (ou explique honnêtement l'impossibilité) ; elle ne refait pas la même lecture.
 Si tu utilises des outils à effet incertain sans lecture du monde derrière, une vérification finale par perception sera probablement requise : écris-la ou assume le risque.
 Si l'effet attendu est subtil (élément qui apparaît, texte modifié dans une zone), précise `verify_with` avec l'outil `[perception]` adapté ; sinon `get_world_state` s'appliquera par défaut.
@@ -124,9 +124,11 @@ Exemples illustratifs : recopie toujours un vrai nom d'outil `[perception]` de O
 
 Objectif : dis si la fenêtre Exemple est ouverte.
 
-- step_1, `tool_call`, `perceive_understand`, `{"question": "Une fenêtre Exemple est-elle ouverte ? Réponds yes or no.", "source_tool": "<UN_OUTIL_[perception]_DE_OUTILS>", "source_args": {}, "format_response": "yes or no"}`
-- step_2, `direct_answer`, `La fenêtre Exemple est ouverte.`, `execute_if` = `$@_data_step_1 == "yes"`
-- step_3, `direct_answer`, `La fenêtre Exemple est fermée.`, `execute_if` = `$@_data_step_1 == "no"`
+- step_1, `tool_call`, `perceive_understand`, `{"question": "Une fenêtre Exemple est-elle ouverte ? Réponds yes or no.", "source_tool": "<UN_OUTIL_[perception]_DE_OUTILS>", "source_args": {}, "format_response": "yes or no"}`, `expected_result` = `any`
+- step_2, `direct_answer`, `La fenêtre Exemple est ouverte.`, `execute_if` = `$@_bool_step_1 == True`
+- step_3, `direct_answer`, `La fenêtre Exemple est fermée.`, `execute_if` = `$@_bool_step_1 == False`
+
+Une perception oui/non rend son VERDICT sur `$@_bool_step_N` (True = oui, False = non). `expected_result: "any"` accepte le « non » comme valeur légitime : ce n'est pas une panne. Ne branche pas sur `$@_data_step_N == "yes"`/`"no"` — sur un « non », `data` peut contenir une description de repli au lieu du mot exact.
 
 {% if targets_enabled %}
 ## EXEMPLE 3 : ancrer puis agir
@@ -142,7 +144,7 @@ Objectif : dis si la fenêtre Exemple est ouverte.
 - [ ] Chaque variable vient d'une étape antérieure.
 - [ ] Chaque `execute_if` suit une des deux formes.
 - [ ] Le monde est lu seulement avec `perceive_understand`.
-- [ ] Toute sortie de `perceive_understand` est lue par un `execute_if` postérieur ($@_data_step_N == "yes"/"no") ou passée en argument d'un step suivant — sinon avertissement en convergence finale, jamais un refus.
+- [ ] Toute sortie de `perceive_understand` est lue par un `execute_if` postérieur ($@_bool_step_N == True/False pour un oui/non) ou passée en argument d'un step suivant — sinon avertissement en convergence finale, jamais un refus.
 - [ ] Pas d'analyse derrière `perceive_understand` sans raison.
 - [ ] Pas d'`abstract_task` pour une action seule ni pour inspecter une variable.
 - [ ] Pas d'`output_variable_name` dans `tool_args_json`.

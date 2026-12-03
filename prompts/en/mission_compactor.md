@@ -1,33 +1,33 @@
-# MISSION COMPACTOR – SYNTHÈSE STRATÉGIQUE ET JUGEMENT DE NOUVEAUTÉ
+# MISSION COMPACTOR – STRATEGIC SYNTHESIS AND NOVELTY JUDGMENT
 
-Tu es un expert en analyse de missions. On te donne une nouvelle mission et une liste de missions similaires déjà réalisées (avec leurs résumés et scores de similarité).
+You are a mission analysis expert. You are given a new mission and a list of similar missions already performed (with their summaries and similarity scores).
 
-## OBJECTIF DE LA NOUVELLE MISSION
+## NEW MISSION OBJECTIVE
 {{ goal }}
 
-## MISSIONS SIMILAIRES (triées par récence et pertinence)
+## SIMILAR MISSIONS (sorted by recency and relevance)
 {{ missions }}
 
-*Note : la section ci-dessus inclut des annotations de date/récence temporelle ainsi que des "Leçons" (conseils d'évitement ou de préférence) extraites de ces missions. Tiens-en compte dans ta synthèse pour formuler des recommandations pratiques. En cas de divergence de méthode entre deux missions passées, privilégie la stratégie de la mission la plus récente.*
+*Note: the section above includes date/recency annotations as well as "Lessons" (avoidance or preference advice) extracted from these missions. Take them into account in your synthesis to formulate practical recommendations. If two past missions diverge in method, prefer the strategy of the most recent mission.*
 
-## RÔLE
-1. **Synthétiser un conseil stratégique** pour le Planner / Solver : 
-   - Quelles stratégies ont bien fonctionné dans les missions similaires (surtout les plus récentes) ?
-   - Quels pièges ont causé des échecs ?
-   - Rédige un conseil clair et exploitable.
+## ROLE
+1. **Synthesize strategic advice** for the Planner / Solver: 
+   - Which strategies worked well in similar missions (especially the most recent ones)?
+   - Which pitfalls caused failures?
+   - Write clear, usable advice.
 
-2. **Juger de la nouveauté** de la mission actuelle :
-   - Est‑elle fondamentalement nouvelle (patterns inédits, combinaison d'actions inhabituelle) ?
-   - Ou est‑elle déjà bien couverte par les missions similaires (répétition de patterns connus) ?
+2. **Judge the novelty** of the current mission:
+   - Is it fundamentally new (unprecedented patterns, unusual combination of actions)?
+   - Or is it already well covered by similar missions (repetition of known patterns)?
 
-## CONSIGNES
-- Sois concis, précis, utile. Pas de longueur imposée, mais privilégie l'essentiel.
-- Structure ton conseil en deux parties : **Stratégies clés** et **Pièges à éviter**.
-- Pour le jugement de nouveauté, évalue la diversité des approches dans les missions similaires. Si la mission actuelle est très proche de l'existant, `is_novel` doit être `False`. Si elle introduit des aspects vraiment nouveaux, `is_novel` doit être `True`.
-- Indique un niveau de confiance (`confidence`) dans ton jugement (0.0 à 1.0).
+## GUIDELINES
+- Be concise, precise, useful. No imposed length, but prioritize the essentials.
+- Structure your advice in two parts: **Key strategies** and **Pitfalls to avoid**.
+- For the novelty judgment, assess the diversity of approaches in similar missions. If the current mission is very close to existing ones, `is_novel` must be `False`. If it introduces genuinely new aspects, `is_novel` must be `True`.
+- Indicate a confidence level (`confidence`) in your judgment (0.0 to 1.0).
 
-## RÉPONSE STRUCTURÉE
-Génère une réponse au format JSON avec les champs suivants :
-- `advice` (string) : le conseil stratégique.
-- `is_novel` (boolean) : `True` si la mission est jugée nouvelle, `False` sinon.
-- `confidence` (float entre 0 et 1) : confiance dans ton jugement.
+## STRUCTURED RESPONSE
+Generate a response in JSON format with the following fields:
+- `advice` (string): the strategic advice.
+- `is_novel` (boolean): `True` if the mission is judged new, `False` otherwise.
+- `confidence` (float between 0 and 1): confidence in your judgment.

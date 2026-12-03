@@ -277,6 +277,7 @@ class Orchestrator(Supervisor, Entity):
                         runtime_state=self.runtime_state
                     )
                 manifest_obj = self.runtime_state.tools_manager.register_host_manifest(manifest_payload)
+                self._apply_manifest_language(manifest_obj)
                 # Capacites embeddings declarees par l'hote (ex: "embeddings-local").
                 try:
                     caps = list(getattr(manifest_obj, "capabilities", []) or [])
@@ -936,7 +937,19 @@ class Orchestrator(Supervisor, Entity):
         # Les autres entités (Solver, Planner, Validator, Presentator, Learner)
         # restent neutres ("") : l'hôte n'a rien à leur dire pour l'instant.
         try:
-            self.llm.system_prompt = getattr(self.runtime_state, "system_prompt", "") or ""
+            from core.language import language_directive
+            _host_voice = (getattr(self.runtime_state, "system_prompt", "") or "").strip()
+            _lang_directive = language_directive(
+                getattr(self.runtime_state, "language", "en")
+            )
+            if _lang_directive not in _host_voice:
+                self.llm.system_prompt = (
+                    f"{_host_voice}\n\n{_lang_directive}"
+                    if _host_voice
+                    else _lang_directive
+                )
+            else:
+                self.llm.system_prompt = _host_voice
         except Exception:
             pass
 
@@ -1049,9 +1062,14 @@ class Orchestrator(Supervisor, Entity):
                     else:
                         unsupported_modalities.append(info_dict)
 
+                from core.language import language_name
                 orchestrator_prompt = loader.load(
                     "orchestrator.md",
                     lang=self.runtime_state.language,
+                    response_language=language_name(
+                        self.runtime_state.language,
+                        ui_lang=self.runtime_state.language,
+                    ),
                     user_message=effective_user_message,
                     history=context_str,
                     advice=advice_orchestrator,
@@ -2262,6 +2280,37 @@ class Orchestrator(Supervisor, Entity):
                 self.runtime_state, projection="planner")
         except Exception:
             _judge_world = ""
+        # Réparation proactive AVANT validation : les perceptions directes
+        # dont la sortie n'est lue par aucune étape suivante sont réécrites en
+        # `perceive_understand` (question existante ou discours générique).
+        # On ne touche jamais une sortie consommée, un wait ni un ciblage.
+        # Objectif : garder la réparation vivante sans refus ni retry.
+        try:
+            from core.plan_validator import repair_direct_perception_calls
+            _tools_mgr = getattr(self.runtime_state, "tools_manager", None)
+            _repaired_ids = repair_direct_perception_calls(
+                plan,
+                _perception_tools,
+                _tool_returns,
+                mission_goal=target_goal,
+                tools_mgr=_tools_mgr,
+            )
+            if _repaired_ids:
+                Logger.info(
+                    f"[Orchestrator] 🔧 Réparation proactive perception : "
+                    f"{len(_repaired_ids)} étape(s) réécrites en perceive_understand "
+                    f"({', '.join(_repaired_ids[:5])})."
+                )
+                Logger.event(
+                    "perception_direct_repaired",
+                    solver_id=child_solver_id,
+                    plan_id=plan_id,
+                    steps=_repaired_ids[:8],
+                )
+        except Exception as _repair_err:
+            Logger.warning(
+                f"[Orchestrator] Réparation proactive perception ignorée : {_repair_err}"
+            )
         outcome = await validator.validate(
             plan=plan,
             child_solver_id=child_solver_id,
@@ -2275,15 +2324,17 @@ class Orchestrator(Supervisor, Entity):
         # elle est stockée pour la convergence finale (juge prudent).
         try:
             _warns = list(getattr(validator, "_last_unconsumed_warnings", None) or [])
+            _store = getattr(self.runtime_state, "perception_warnings_by_solver", None)
+            if not isinstance(_store, dict):
+                _store = {}
+                self.runtime_state.perception_warnings_by_solver = _store
             if _warns:
-                try:
-                    _store = getattr(self.runtime_state, "perception_warnings_by_solver", None)
-                    if not isinstance(_store, dict):
-                        _store = {}
-                        self.runtime_state.perception_warnings_by_solver = _store
-                    _store[child_solver_id] = _warns
-                except Exception:
-                    pass
+                _store[child_solver_id] = _warns
+            else:
+                # Pas de perception non consommée sur ce plan : ne pas laisser
+                # un avertissement d'une validation précédente contaminer la
+                # convergence du plan courant.
+                _store.pop(child_solver_id, None)
         except Exception:
             pass
 
@@ -2301,42 +2352,6 @@ class Orchestrator(Supervisor, Entity):
                 _any_store.pop(child_solver_id, None)
         except Exception:
             pass
-
-        # Réparation auto (pas de refus en boucle) : si le SEUL grief est de
-        # la perception directe, on réécrit en perceive_understand et on
-        # re-valide une fois. Le planner faible ne sait pas se corriger seul.
-        if not outcome.is_valid:
-            from core.plan_validator import (
-                find_unknown_plan_tools,
-                find_malformed_step_args,
-                find_reserved_plan_tools,
-                find_direct_perception_calls,
-                find_invalid_perceive_sources,
-                repair_direct_perception_calls,
-            )
-            _only_perception = (
-                not find_unknown_plan_tools(plan, _known_tools, _prod_skills)
-                and not find_malformed_step_args(plan)
-                and not find_reserved_plan_tools(plan)
-                and not find_invalid_perceive_sources(plan, _known_tools)
-                and bool(find_direct_perception_calls(plan, _perception_tools, _tool_returns))
-            )
-            if _only_perception:
-                _repaired_ids = repair_direct_perception_calls(plan, _perception_tools, _tool_returns)
-                if _repaired_ids:
-                    Logger.info(
-                        f"[Orchestrator] 🔧 Réparation auto perception : {len(_repaired_ids)} étape(s) "
-                        f"réécrites en perceive_understand ({', '.join(_repaired_ids[:5])})."
-                    )
-                    outcome = await validator.validate(
-                        plan=plan,
-                        child_solver_id=child_solver_id,
-                        target_goal=target_goal,
-                        previous_attempts=previous_attempts,
-                        mission_history_tree=mission_history_tree,
-                        world_snapshot=_judge_world,
-                        strategy=strategy,
-                    )
 
         # Plan accepté : deux canaux DISTINCTS (voir `store_plan_warnings`).
         try:
@@ -3110,6 +3125,32 @@ class Orchestrator(Supervisor, Entity):
                 except Exception as e:
                     Logger.warning(f"[Orchestrator] Espace mémoire {attr} : {e}")
 
+    def _apply_manifest_language(self, manifest_obj: Any) -> None:
+        """Adopte la langue du manifeste si `runtime.configure` ne l'a pas fixée.
+
+        Priorité du contrat : une langue explicite envoyée par l'hôte dans
+        `runtime.configure.language` n'est jamais écrasée par un manifeste
+        enregistré ensuite. Sinon, `environment.langue` / `metadata.locale` /
+        `language` alimentent le choix des prompts `.md`.
+        """
+        try:
+            from core.language import choose_language
+            lang, source = choose_language(
+                None,
+                manifest=manifest_obj,
+                current=getattr(self.runtime_state, "language", ""),
+                current_source=getattr(self.runtime_state, "language_source", "default"),
+            )
+            if source != "host_manifest":
+                return
+            self.runtime_state.language = lang
+            self.runtime_state.language_source = source
+            from core.i18n import setup_i18n
+            setup_i18n(lang)
+            Logger.info(f"[Orchestrator] Langue du manifeste appliquée : {lang}.")
+        except Exception as e:
+            Logger.warning(f"[Orchestrator] Langue du manifeste ignorée : {e}")
+
     # =====================================================
     # CONFIGURATION RUNTIME
     # =====================================================
@@ -3135,7 +3176,23 @@ class Orchestrator(Supervisor, Entity):
         if hasattr(self.runtime_state, "cancel_requested_for_turn"):
             self.runtime_state.cancel_requested_for_turn = False
         self.runtime_state.system_prompt = payload.get("system_prompt", "")
-        self.runtime_state.language = payload.get("language", "en")
+        # Langue : explicite `runtime.configure.language` > manifeste hôte
+        # (`language`/`langue`/`locale`, racine/environment/metadata) > courant.
+        # Le PromptLoader résout ensuite le dossier `prompts/<lang>` réellement
+        # disponible (repli `en`, jamais `base` français en silence).
+        from core.language import choose_language
+        _manifest_for_lang = payload.get("host_manifest") or getattr(
+            self.runtime_state, "host_manifest", None
+        )
+        _lang, _lang_source = choose_language(
+            payload,
+            manifest=_manifest_for_lang,
+            current=getattr(self.runtime_state, "language", ""),
+            current_source=getattr(self.runtime_state, "language_source", "default"),
+        )
+        self.runtime_state.language = _lang
+        self.runtime_state.language_source = _lang_source
+        Logger.info(f"[Orchestrator] Langue des prompts = {_lang} (source: {_lang_source}).")
         self.runtime_state.environment = payload.get("environment", "simulated")
         from utils.config import resolve_hitl_policy, resolve_world_snapshot_chars
         self.runtime_state.hitl_policy = resolve_hitl_policy(payload)
