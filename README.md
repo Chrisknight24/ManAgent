@@ -8,6 +8,15 @@
 JSON over stdin/stdout, so a Qt app, a web backend, or a CLI can drive it
 without touching Python internals.
 
+## Used by AutoCUse
+
+AutoCUse (Automatic Computer Use) is the Windows application built on this
+runtime: a visual studio to record and replay tasks, and an assistant driven by
+plain language.
+
+- Website: <https://www.autocuse.com>
+- Documentation: <https://www.autocuse.com/en/docs>
+
 ```
 Host (Qt / Web / CLI) ──JSON──▶  ManAgent  ──▶  LLM providers
                                       │
